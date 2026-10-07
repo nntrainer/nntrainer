@@ -70,5 +70,7 @@ along with `libnntrainer.so`, `libccapi-nntrainer.so` and `libc++_shared.so`.
 
 `.github/workflows/android.yml` performs the above for
 `unittest_nntrainer_cpu_backend_fp16` as a **compile-only** check, since the
-runner is x86_64 and cannot execute an arm64 binary. Nothing in CI runs these
-tests; see issue #4370.
+runner is x86_64 and cannot execute an arm64 binary. None of the binaries
+built from `test/jni` is run in CI. The same cpu_backend fp16 test source is
+built natively and run on aarch64 Linux by
+`.github/workflows/ubuntu_arm64_fp16.yml`; see issue #4370 for the rest.

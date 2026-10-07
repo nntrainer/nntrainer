@@ -59,12 +59,11 @@ jobs:
         ndk-build NDK_PROJECT_PATH=./ APP_BUILD_SCRIPT=./Android.mk NDK_APPLICATION_MK=./Application.mk
         popd
         echo "::endgroup::"
-    # Compile-only guard for the ARM FP16 cpu_backend unit test. Nothing else in
-    # CI builds test/unittest/unittest_nntrainer_cpu_backend_fp16.cpp: it is
-    # registered only in test/jni/Android.mk, and in the x86 meson_test job
-    # nntrainer::sgemv would not reach neon::* even if it were built. This
-    # cannot run the test - the runner is x86_64 - but it keeps the file from
-    # rotting unnoticed. Running it for real needs an aarch64 Linux job.
+    # Compile-only guard for the ARM FP16 cpu_backend unit test's Android
+    # build. It cannot run the test - the runner is x86_64 - but it keeps the
+    # test/jni build of that file from rotting unnoticed. The same source is
+    # built natively and actually run on aarch64 Linux by
+    # .github/workflows/ubuntu_arm64_fp16.yml.
     - name: Build ARM FP16 cpu_backend unit test (compile only)
       if: env.rebuild == '1' && matrix.cl_options == '-Denable-opencl=false'
       run: |
