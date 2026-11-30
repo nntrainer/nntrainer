@@ -32,7 +32,9 @@ using the code bank as context.
    comparison to `verified` -- only then are they reused.
 
 A model that a whole-model box explains (Gemma4, LFM2) is copied from the bank
-with renamed classes instead of being retyped by the LLM.
+with renamed classes instead of being retyped by the LLM. When the bank has no
+converter for it, Claude writes only weight_converter.py, against the copied
+C++ (build_converter_prompt).
 """
 from __future__ import annotations
 
@@ -46,6 +48,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import causallm_kb as kb
+from .builtin_features import BUILTIN_FEATURES
 from .checklist import (
     ChecklistReport,
     ModelFacts,
@@ -55,7 +58,7 @@ from .checklist import (
     run_checklist,
 )
 from .code_bank import CodeBank, workbench_dir
-from .codegen_validator import ValidationResult, validate
+from .codegen_validator import ValidationResult, validate, validate_converter
 from .cpp_extract import find_classes, find_layer_types
 from .checklist import FeatureResult, derived_facts
 from . import compile_check
@@ -76,6 +79,56 @@ HF_CLASS_FOR_HOOK = {
 
 class CodegenError(RuntimeError):
     """Code generation, review or verification cannot go on."""
+
+
+#: Plan states of a whole-model match that are copied from the bank. A
+#: needs_verification copy is upstream code that Verify then proves.
+WHOLE_MODEL_STATES = ("reuse", "needs_verification")
+
+CONVERTER = "weight_converter.py"
+
+
+def converter_needs_writing(plan: dict) -> bool:
+    """True when the plan has no bank converter to use, so Claude writes one
+    (the same rule make_spec applies)."""
+    conv = plan.get("converter") or {}
+    return not (
+        conv.get("state") == "reuse"
+        or (conv.get("state") == "needs_verification" and conv.get("unverified_matches"))
+    )
+
+
+def _lfm2_config(cfg: dict) -> Tuple[dict, List[str]]:
+    """LFM2's config class (transformers configuration_lfm2.py) derives
+    layer_types from full_attn_idxs and reads tie_embedding as
+    tie_word_embeddings; upstream's Lfm2CausalLM reads only those two names
+    (it throws without layer_types and builds an untied lm_head without
+    tie_word_embeddings, which the tied checkpoints have no weights for)."""
+    out, changes = dict(cfg), []
+    layers = out.get("num_hidden_layers")
+    if "layer_types" not in out and isinstance(layers, int):
+        idxs = out.pop("full_attn_idxs", None)
+        full = set(idxs) if isinstance(idxs, list) else set(range(layers))
+        out["layer_types"] = ["full_attention" if i in full else "conv" for i in range(layers)]
+        changes.append("layer_types (from full_attn_idxs)" if idxs is not None else "layer_types")
+    if "tie_word_embeddings" not in out:
+        had = "tie_embedding" in out
+        out["tie_word_embeddings"] = bool(out.pop("tie_embedding", True))
+        changes.append("tie_word_embeddings" + (" (from tie_embedding)" if had else ""))
+    return out, changes
+
+
+#: model_type -> the keys its Hugging Face config class derives that upstream's
+#: C++ reads only under the derived name.
+_DERIVED_CONFIG: Dict[str, Callable[[dict], Tuple[dict, List[str]]]] = {"lfm2": _lfm2_config}
+
+
+def config_for_upstream(raw: dict) -> Tuple[dict, List[str]]:
+    """config.json as upstream's C++ needs it: the keys Hugging Face derives
+    when it loads the config are written out under the names the C++ reads.
+    Returns (config, what changed); unchanged for most models."""
+    derive = _DERIVED_CONFIG.get(str((raw or {}).get("model_type") or ""))
+    return derive(raw) if derive else (raw, [])
 
 
 def generated_root() -> Path:
@@ -132,6 +185,7 @@ class GenSpec:
     whole_model: Optional[dict] = None
     tensors: Dict[str, Any] = field(default_factory=dict)
     tensor_counts: Dict[str, int] = field(default_factory=dict)
+    tensor_examples: Dict[str, str] = field(default_factory=dict)   # normalised -> one raw name
     tensors_whole_model: bool = False
     known_layer_types: List[str] = field(default_factory=list)
     core_layer_types: List[str] = field(
@@ -242,7 +296,9 @@ def make_spec(
         k: v for k, v in report.unclaimed_config.items() if guess_hook(k) not in STRUCTURAL_HOOKS
     }
     whole = (
-        plan.get("whole_model") if (plan.get("whole_model") or {}).get("state") == "reuse" else None
+        plan.get("whole_model")
+        if (plan.get("whole_model") or {}).get("state") in WHOLE_MODEL_STATES
+        else None
     )
     return GenSpec(
         model_id=model_id,
@@ -260,6 +316,7 @@ def make_spec(
         whole_model=whole,
         tensors=dict(facts.tensors),
         tensor_counts=dict(facts.tensor_counts),
+        tensor_examples=dict(facts.tensor_examples),
         tensors_whole_model=bool(whole),
         known_layer_types=types,
         core_layer_types=list(bank.get_meta("nntrainer_core_layer_types", []) or []),
@@ -566,6 +623,136 @@ def build_user_prompt(spec: GenSpec, report: ChecklistReport, bank: CodeBank, ra
     return "\n".join(out)
 
 
+CONVERTER_RULES = """You write weight_converter.py for a model in nntrainer's \
+Applications/CausalLM. The model's C++ is fixed (shown in the message) and is not changed: you \
+write only the converter.
+
+WHAT IT WRITES
+- nntrainer's .bin is the raw data of the model's weights, one tensor after another, with no names \
+and no header. The C++ reads them in the order it creates its weight-bearing layers, so write each \
+layer's weights in exactly that order (read constructModel and every method it calls; where the \
+decoder layers are of several kinds, each kind has its own order).
+- Write each tensor in the layout of the nntrainer layer that reads it:
+  * fully_connected and lm_head weights: Hugging Face nn.Linear stores [out, in]; write it transposed, \
+[in, out].
+  * norm weights (rms_norm, reshaped_rms_norm) and the embedding: as they are.
+  * tied embeddings (tie_word_embeddings): the output head shares the embedding; write nothing for it.
+  * a custom layer's weight: in the layout its header (shown) documents. Work out what each index \
+means in Hugging Face's tensor and in the layer, and convert exactly (for example the tap order of a \
+convolution kernel); a tensor that only has the right shape still computes the wrong thing.
+- float32, C order: np.ascontiguousarray(...).tofile(file).
+
+ENTRY POINT
+- Define at module level: save_{slug}_for_nntrainer(params, config, dtype, file)
+  * params: the checkpoint's tensors by their Hugging Face names (torch tensors, float32). A tiny test \
+model's state_dict also has lm_head.weight when the embeddings are tied; skip it then.
+  * config: the Hugging Face config object (config.num_hidden_layers, config.tie_word_embeddings, and \
+per-layer lists such as config.layer_types where the model has them).
+  * dtype: "float32".  file: a binary file object open for writing.
+- Verify calls it on a tiny random-weight copy of the model, and Build & Run on the real checkpoint. \
+Keep a small main() command line like the example converter's.
+
+OUTPUT FORMAT
+Reply with the file only, wrapped exactly like this, and nothing else before or after it:
+<<<FILE: weight_converter.py>>>
+...complete file content...
+<<<END FILE>>>
+"""
+
+
+#: Checklist features whose converter changes tensor values (not only their
+#: layout), e.g. Gemma's 1 + norm weight.
+_VALUE_FEATURES = {f["id"] for f in BUILTIN_FEATURES if "converter" in f.get("hooks", [])}
+
+
+def build_converter_system_prompt(spec: GenSpec) -> str:
+    """The system prompt when Claude writes only the weight converter."""
+    return CONVERTER_RULES.format(slug=spec.slug)
+
+
+def _custom_layer_headers(bank: CodeBank, files: Dict[str, str]) -> Dict[str, str]:
+    """Headers of the custom layers the model's C++ registers itself (their
+    comments document the weight layouts)."""
+    classes = set()
+    for name, text in files.items():
+        if name.endswith(".cpp"):
+            classes |= set(re.findall(r"createLayer<\s*causallm::(\w+)\s*>", text))
+    out: Dict[str, str] = {}
+    for entry in bank.list(kind="layer", status=("verified", "approved")):
+        for name, text in entry["files"].items():
+            if name.endswith((".h", ".hpp")) and any(
+                re.search(rf"\bclass\s+{re.escape(c)}\b", text) for c in classes
+            ):
+                out[os.path.basename(name)] = text
+    return out
+
+
+# pylint: disable-next=too-many-arguments
+def build_converter_prompt(spec: GenSpec, report: ChecklistReport, bank: CodeBank, raw_config: dict,
+                           hf_sources: Dict[str, str], files: Dict[str, str]) -> str:
+    """The task prompt when the model's C++ is copied from the bank and Claude
+    writes only its weight converter: the copied C++ (its layer creation order
+    is the .bin order), the custom layers' headers, the upstream fixture
+    generator (the order), an example converter, the tensors, config.json and
+    the Hugging Face code."""
+    cpp = sorted((n for n in files if n.endswith((".h", ".cpp"))),
+                 key=lambda n: (not n.endswith(".h"), n))
+    out = [
+        f"# Task\nWrite weight_converter.py for `{spec.model_id}` ({spec.hf_architecture}).",
+        f"The C++ below ({', '.join(cpp)}) is upstream nntrainer code, copied as it is; it is not"
+        f" changed. Entry point: save_{spec.slug}_for_nntrainer(params, config, dtype, file).",
+        "\n# The model's C++ (the order it creates its layers is the order of the .bin)",
+    ]
+    out += [f"### {name}\n" + _fence("cpp", files[name]) for name in cpp]
+    headers = _custom_layer_headers(bank, files)
+    if headers:
+        out.append("\n# Headers of the custom layers it registers (their weight layouts)")
+        out += [f"### {name}\n" + _fence("cpp", text) for name, text in sorted(headers.items())]
+    arch = str((spec.whole_model or {}).get("entry", "")).split(":", 1)[-1]
+    fixture = bank.get(f"converter:fixture-generator/{arch}") if arch else None
+    if fixture:
+        out.append(
+            "\n# The upstream test's fixture generator for this model\nIt writes the .bin this C++"
+            " reads, in the order the C++ expects. It creates its weights directly in nntrainer's"
+            " layout, so it never shows how a Hugging Face tensor is converted: use it for the"
+            " order, not for the layouts.\n" + _fence("python", fixture["code"])
+        )
+    # Not a converter that changes values for a feature this model lacks (e.g.
+    # Gemma's 1 + norm weight): Claude would copy the step.
+    ticked = {f.id for f in report.ticked}
+    example = [
+        e
+        for e in bank.search(
+            "weight converter " + " ".join(sorted(ticked)),
+            kind="converter",
+            statuses=("verified",),
+            limit=8,
+            embeddings="off",
+        )
+        if e.get("variant") != "fixture" and not (set(e["features"]) & _VALUE_FEATURES) - ticked
+    ]
+    if example:
+        out.append(
+            f"\n# Example converter of another model (verified): {example[0]['id']}\nFollow its"
+            " structure and command line; leave out any step this model's Hugging Face code does"
+            " not need.\n" + _fence("python", example[0]["code"])
+        )
+    out.append(
+        "\n# Checkpoint tensors (layer index shown as *; the keys of params are the full names,"
+        " as in the examples)\n"
+        + "\n".join(
+            f"{t}  {spec.tensors[t]}  x{spec.tensor_counts.get(t, 1)}"
+            + (f"  e.g. {spec.tensor_examples[t]}" if t in spec.tensor_examples else "")
+            for t in sorted(spec.tensors)
+        )
+    )
+    out.append("\n# config.json\n" + _fence("json", json.dumps(raw_config, indent=1, default=str)))
+    if hf_sources:
+        out.append("\n# Hugging Face reference implementation")
+        out += [f"### {name}\n" + _fence("python", src) for name, src in hf_sources.items()]
+    return "\n".join(out)
+
+
 def retry_prompt(base: str, errors: List[str], files: Dict[str, str]) -> str:
     """The prompt again, with the failed checks and the previous files."""
     prev = "\n".join(f"<<<FILE: {n}>>>\n{t}\n<<<END FILE>>>" for n, t in files.items())
@@ -651,8 +838,9 @@ def glue_files(
         for k in ("bos_token_id", "eos_token_id", "pad_token_id")
         if k in raw_config
     }
+    config = config_for_upstream(raw_config)[0]
     return {"meson.build": meson, reg_name: reg,
-            "res/config.json": json.dumps(raw_config, indent=2, default=str) + "\n",
+            "res/config.json": json.dumps(config, indent=2, default=str) + "\n",
             "res/generation_config.json": json.dumps(gen, indent=2, default=str) + "\n",
             "res/nntr_config.json": json.dumps(nntr, indent=2) + "\n"}
 
@@ -726,6 +914,12 @@ def generate(facts: ModelFacts, bank: CodeBank, llm: Optional[LLM], out_root: Op
     """Generate, check and save CausalLM code for a model; returns the review."""
     hf_sources = hf_sources or {}
     raw_config = raw_config if raw_config is not None else dict(facts.config)
+    raw_config, changed = config_for_upstream(raw_config)
+    if changed:
+        log(
+            f"res/config.json: wrote {', '.join(changed)} -- Hugging Face derives these when it"
+            " loads the config, and upstream's C++ reads only these names"
+        )
     model_id = model_id or facts.name
     report = run_checklist(facts, bank.learned_features())
     plan = match_bank(report, bank)
@@ -749,9 +943,15 @@ def generate(facts: ModelFacts, bank: CodeBank, llm: Optional[LLM], out_root: Op
         validation = ValidationResult()
         generator = "copied from the code bank (whole-model match)"
         log(
-            f"Whole-model match {spec.whole_model['entry']}: copying the verified files with"
-            " renamed classes"
+            f"Whole-model match {spec.whole_model['entry']} ({spec.whole_model['status']}): copying"
+            " its files with renamed classes"
         )
+        if spec.converter_action == "write":
+            files, validation, attempts = _write_converter(
+                spec, report, bank, llm, raw_config, hf_sources, files, work, max_attempts, log
+            )
+            if attempts:
+                generator += "; weight converter: claude-cli"
     else:
         if llm is None:
             raise CodegenError("the Claude CLI is not available")
@@ -783,7 +983,35 @@ def generate(facts: ModelFacts, bank: CodeBank, llm: Optional[LLM], out_root: Op
     return review
 
 
+NO_CONVERTER_LLM = (
+    "no weight_converter.py: the code bank has no converter for this model, and the Claude CLI is"
+    " not available to write one -- set it up (aiCompilerWorkbench.claudePath), then Regenerate the"
+    " weight converter"
+)
+
+
 # pylint: disable-next=too-many-arguments
+def _write_converter(spec: GenSpec, report: ChecklistReport, bank: CodeBank, llm: Optional[LLM],
+                     raw_config: dict, hf_sources: Dict[str, str], files: Dict[str, str],
+                     work: Path, max_attempts: int, log: Callable[[str], None]
+                     ) -> Tuple[Dict[str, str], ValidationResult, int]:
+    """weight_converter.py for a whole-model copy, written by Claude against the
+    copied C++. Returns (the files with the converter, its checks, attempts)."""
+    if llm is None:
+        log(NO_CONVERTER_LLM)
+        return files, ValidationResult(errors=[NO_CONVERTER_LLM]), 0
+    system = build_converter_system_prompt(spec)
+    user = build_converter_prompt(spec, report, bank, raw_config, hf_sources, files)
+    (work / "converter_system_prompt.txt").write_text(system, encoding="utf-8")
+    (work / "converter_user_prompt.txt").write_text(user, encoding="utf-8")
+    conv, vres, attempts = _llm_loop(
+        spec, bank, llm, system, user, work, max_attempts, log,
+        check=lambda got: validate_converter(got, spec), keep=(CONVERTER,), tag="converter_",
+    )
+    return dict(files, **conv), vres, attempts
+
+
+# pylint: disable-next=too-many-arguments,too-many-locals
 def _llm_loop(
     spec: GenSpec,
     bank: CodeBank,
@@ -793,22 +1021,31 @@ def _llm_loop(
     work: Path,
     max_attempts: int,
     log: Callable[[str], None],
+    check: Optional[Callable[[Dict[str, str]], ValidationResult]] = None,
+    keep: Optional[Tuple[str, ...]] = None,
+    tag: str = "",
 ) -> Tuple[Dict[str, str], ValidationResult, int]:
+    """Ask Claude, check the reply, and ask again with the errors. `keep` limits
+    the reply to those files and `check` replaces the full validation (both for
+    a converter written on its own); `tag` prefixes the saved replies."""
     prompt, files, vres = user, {}, ValidationResult(errors=["no reply"])
+    what = ", ".join(keep) if keep else f"{spec.header_name} / {spec.source_name}"
     for attempt in range(1, max_attempts + 1):
-        log(
-            f"Claude CLI: generating {spec.header_name} / {spec.source_name} (attempt"
-            f" {attempt}/{max_attempts})"
-        )
+        log(f"Claude CLI: generating {what} (attempt {attempt}/{max_attempts})")
         reply = llm(system, prompt)
-        (work / f"reply_{attempt}.txt").write_text(reply or "", encoding="utf-8")
+        (work / f"{tag}reply_{attempt}.txt").write_text(reply or "", encoding="utf-8")
         got = parse_files(reply)
+        if keep is not None:
+            got = {name: text for name, text in got.items() if name in keep}
         if not got:
-            vres = ValidationResult(errors=["the reply contained no <<<FILE: ...>>> blocks"])
+            vres = ValidationResult(
+                errors=["the reply contained no <<<FILE: ...>>> blocks"
+                        + (f" for {what}" if keep else "")]
+            )
         else:
             files = got
-            vres = validate(files, spec, bank)
-        (work / f"validation_{attempt}.json").write_text(
+            vres = check(files) if check else validate(files, spec, bank)
+        (work / f"{tag}validation_{attempt}.json").write_text(
             json.dumps(vres.to_dict(), indent=2), encoding="utf-8"
         )
         if vres.passed:
@@ -1177,14 +1414,32 @@ def _current_files(out_dir: Path, spec: GenSpec, review: dict) -> Dict[str, str]
         p["file"] for p in review["parts"] if p["kind"] == "layer"
     ]
     if spec.converter_action == "write":
-        names.append("weight_converter.py")
+        names.append(CONVERTER)
     if spec.whole_model:
         names = [
             n
             for n in review["files"]
             if n.endswith((".h", ".cpp")) and not n.startswith("register_")
-        ]
+        ] + ([CONVERTER] if spec.converter_action == "write" else [])
     return {n: (out_dir / n).read_text(encoding="utf-8") for n in names if (out_dir / n).exists()}
+
+
+def _whole_model_checks(files: Dict[str, str], spec: GenSpec) -> ValidationResult:
+    """A whole-model copy's C++ is upstream's code; only a converter Claude wrote is checked."""
+    if spec.converter_action == "write":
+        return validate_converter(files, spec)
+    return ValidationResult()
+
+
+def whole_model_register(out_dir: Path, spec: GenSpec) -> Dict[str, str]:
+    """{architecture: class} of a whole-model copy's register_<slug>_workbench.cpp."""
+    return dict(
+        re.findall(
+            r'registerModel\(\s*"([^"]+)".*?make_unique<(\w+)>',
+            (out_dir / f"register_{spec.slug}_workbench.cpp").read_text(encoding="utf-8"),
+            re.S,
+        )
+    )
 
 
 def recheck(review_path: os.PathLike, bank: CodeBank) -> dict:
@@ -1192,16 +1447,8 @@ def recheck(review_path: os.PathLike, bank: CodeBank) -> dict:
     review = load_review(review_path)
     spec, report, plan, out_dir, hf_sources, raw, gen = _reload(review)
     files = _current_files(out_dir, spec, review)
-    vres = ValidationResult() if spec.whole_model else validate(files, spec, bank)
-    register = None
-    if spec.whole_model:
-        register = dict(
-            re.findall(
-                r'registerModel\(\s*"([^"]+)".*?make_unique<(\w+)>',
-                (out_dir / f"register_{spec.slug}_workbench.cpp").read_text(encoding="utf-8"),
-                re.S,
-            )
-        )
+    vres = _whole_model_checks(files, spec) if spec.whole_model else validate(files, spec, bank)
+    register = whole_model_register(out_dir, spec) if spec.whole_model else None
     return _finalise(
         out_dir,
         spec,
@@ -1228,9 +1475,12 @@ def regenerate(review_path: os.PathLike, part_id: str, comment: str, bank: CodeB
     review = load_review(review_path)
     spec, report, plan, out_dir, hf_sources, raw, gen = _reload(review)
     if spec.whole_model:
-        raise CodegenError(
-            "whole-model copies are not regenerated; edit the files and re-check instead"
-        )
+        if spec.converter_action != "write" or part_id not in ("weight_converter", VERIFY_PART):
+            raise CodegenError(
+                "whole-model copies are not regenerated (their C++ is upstream's code); only the"
+                " weight converter Claude wrote for them is -- edit the files and re-check instead"
+            )
+        return _regenerate_converter(review, part_id, comment, bank, llm, max_attempts, log)
     work = out_dir / ".codegen"
     system = (work / "system_prompt.txt").read_text(encoding="utf-8")
     user = (work / "user_prompt.txt").read_text(encoding="utf-8")
@@ -1276,6 +1526,68 @@ def regenerate(review_path: os.PathLike, part_id: str, comment: str, bank: CodeB
         source="generated",
         attempts=review.get("attempts", 0) + attempts,
         generator=review.get("generator", "claude-cli"),
+        previous=review,
+    )
+
+
+# pylint: disable-next=too-many-arguments,too-many-locals
+def _regenerate_converter(review: dict, part_id: str, comment: str, bank: CodeBank, llm: LLM,
+                          max_attempts: int, log: Callable[[str], None]) -> dict:
+    """Claude writes a whole-model copy's weight converter again, after a
+    reviewer's comment or a failed Verify; the copied C++ stays as it is."""
+    spec, report, plan, out_dir, hf_sources, raw, gen = _reload(review)
+    work = out_dir / ".codegen"
+    current = _current_files(out_dir, spec, review)
+    system_path = work / "converter_system_prompt.txt"
+    user_path = work / "converter_user_prompt.txt"
+    if system_path.is_file() and user_path.is_file():
+        system = system_path.read_text(encoding="utf-8")
+        user = user_path.read_text(encoding="utf-8")
+    else:  # generated before Claude wrote converters for whole-model copies
+        system = build_converter_system_prompt(spec)
+        user = build_converter_prompt(spec, report, bank, raw, hf_sources, current)
+        system_path.write_text(system, encoding="utf-8")
+        user_path.write_text(user, encoding="utf-8")
+    if part_id == VERIFY_PART:
+        heading, change = (
+            "Fix the mismatch against Hugging Face",
+            "Find and fix the cause in weight_converter.py (the C++ is upstream's code and does not"
+            " change)",
+        )
+    else:
+        heading, change = "Reviewer feedback on the weight converter", "Change weight_converter.py"
+    ask = (
+        user
+        + f"\n\n# {heading}\n{comment.strip() or '(no comment)'}\n{change}; return the whole file"
+        " again in the same format."
+    )
+    if current.get(CONVERTER):
+        ask += (
+            f"\n\n# Current weight_converter.py\n<<<FILE: {CONVERTER}>>>\n{current[CONVERTER]}\n"
+            "<<<END FILE>>>"
+        )
+    conv, vres, attempts = _llm_loop(
+        spec, bank, llm, system, ask, work, max_attempts, log,
+        check=lambda got: validate_converter(got, spec), keep=(CONVERTER,), tag="converter_",
+    )
+    generator = review.get("generator", "")
+    if "claude-cli" not in generator:
+        generator += "; weight converter: claude-cli"
+    return _finalise(
+        out_dir,
+        spec,
+        report,
+        plan,
+        dict(current, **conv),
+        vres,
+        bank,
+        hf_sources,
+        raw,
+        gen,
+        whole_model_register(out_dir, spec),
+        source="generated",
+        attempts=review.get("attempts", 0) + attempts,
+        generator=generator,
         previous=review,
     )
 

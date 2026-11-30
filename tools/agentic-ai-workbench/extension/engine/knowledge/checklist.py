@@ -603,6 +603,10 @@ def match_bank(report: ChecklistReport, bank) -> Dict[str, Any]:
         if whole:
             info["state"] = whole["state"]
             info["reuse"] = whole["entry"] if info["state"] == "reuse" else None
+            if info["state"] == "needs_verification":
+                # Upstream code no Hugging Face comparison has proved yet: it
+                # is copied as it is and Verify proves it.
+                info["unverified_matches"] = [whole["entry"]]
             plan["hooks"][hook] = info
             continue
         reusable = bank.find_reusable("hook", ticked, hook=hook) if ticked else []

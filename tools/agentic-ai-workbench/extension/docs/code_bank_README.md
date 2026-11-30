@@ -76,7 +76,12 @@ hierarchy, plus the methods the test calls, followed through the code with
 C++ dispatch rules. Everything else hand-written is `approved`: merged upstream,
 but no reference test covers it. That includes GPT-OSS, the slim/cached MoE
 variants, TimmViT, and the base `Transformer::createAttention` used by Llama.
-The workbench records this evidence; it does not re-run those tests.
+A test counts only if its fixture was made with HF transformers (its `meta.json`
+has a `transformers_version`). LFM2's fixture is a pure-PyTorch copy of
+nntrainer's own maths, so the LFM2 code stays `approved` until the workbench's
+Verify compares it with HF. The workbench records this evidence; it does not
+re-run those tests. A bank captured under older rules is captured again on the
+next run; entries the workbench's Verify proved stay `verified`.
 
 ## The checklist
 
@@ -129,8 +134,11 @@ The pipeline step **C++ Generator (Claude CLI)** (`engine/agents/causallm_codege
    * **Regenerate:** your comment goes to Claude.
    * **Reject.**
 
-A whole-model match (Gemma4, LFM2) is copied from the bank with renamed classes. No LLM call is
-made for it.
+A whole-model match (Gemma4, LFM2) is copied from the bank with renamed classes; Claude does not
+retype it. When the bank has no converter for it (LFM2), Claude writes only `weight_converter.py`,
+against the copied C++, and Regenerate / Fix-after-Verify change only that file. `res/config.json`
+and a run's `config.json` also get the keys HF derives that upstream's C++ reads (LFM2:
+`layer_types` from `full_attn_idxs`, `tie_word_embeddings` from `tie_embedding`).
 
 Settings: `useClaudeCodegen`, `claudePath` (empty = PATH, `~/.local/bin`, or the copy bundled with the
 Claude Code VS Code extension), `claudeModel`, `claudeCliTimeout`, `codegenMaxAttempts`,

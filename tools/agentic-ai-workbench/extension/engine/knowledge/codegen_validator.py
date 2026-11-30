@@ -23,6 +23,8 @@ Errors (the files are sent back to Claude with these):
   * custom layer types are registered (unless the base already registers them)
   * forbidden symbols
   * a written weight converter is valid Python and mentions every tensor
+    (validate_converter checks only that, for a converter Claude writes on its
+    own against a whole-model copy)
 """
 from __future__ import annotations
 
@@ -104,6 +106,34 @@ def _calls(code: str, name: str) -> List[Tuple[int, str]]:
             k += 1
         found.append((match.start(), code[match.start():k + 1]))
     return found
+
+
+def _header_properties(bank) -> Dict[str, frozenset]:
+    """{layer type: the property keys its header declares} for the CausalLM
+    layers in the bank (read by capture from each layer's std::tuple of props)."""
+    out: Dict[str, frozenset] = {}
+    for entry in bank.list(kind="layer") if bank else []:
+        evidence = entry.get("evidence") or {}
+        for layer_type in evidence.get("layer_types", []):
+            out[layer_type] = out.get(layer_type, frozenset()) | frozenset(
+                evidence.get("properties", [])
+            )
+    return out
+
+
+def _call_properties(call: str, text: str) -> Optional[List[str]]:
+    """The withKey names of a createLayer call: from its own {...} list, or from
+    the list a named vector was set to in the same file
+    (std::vector<std::string> q_norm_params = {...}); None when they are built
+    somewhere else."""
+    args = re.match(r'createLayer\s*\(\s*"[A-Za-z0-9_]+"\s*,\s*(\w+)\s*\)\s*$', call, re.S)
+    if args is None:
+        return re.findall(r'withKey\(\s*"([A-Za-z0-9_]+)"', call)
+    init = re.search(rf"\b{re.escape(args.group(1))}\s*=\s*\{{(.*?)\}}\s*;", mask_non_code(text),
+                     re.S)
+    if init is None:
+        return None
+    return re.findall(r'withKey\(\s*"([A-Za-z0-9_]+)"', text[init.start(1):init.end(1)])
 
 
 def _base_registered_types(bank) -> Set[str]:
@@ -270,6 +300,7 @@ def validate(files: Dict[str, str], spec, bank=None) -> ValidationResult:
         | set(new_types)
     )
     used: Set[str] = set()
+    header_props = _header_properties(bank)
     for name, text in cpp_files.items():
         if name in extra:
             continue
@@ -284,15 +315,18 @@ def validate(files: Dict[str, str], spec, bank=None) -> ValidationResult:
                     f'unknown layer type "{type_name}" (not an nntrainer or CausalLM layer)'
                 )
                 continue
-            props = re.findall(r'withKey\(\s*"([A-Za-z0-9_]+)"', call)
+            props = _call_properties(call, text)
+            if props is None:
+                continue  # built somewhere this file does not show
             if "name" not in props:
                 result.errors.append(f'createLayer("{type_name}", ...) has no withKey("name", ...)')
             allowed = (
-                allowed_props(type_name)
+                {p.lower() for p in allowed_props(type_name)}
+                | header_props.get(type_name, frozenset())
                 if type_name in BUILTIN_TYPES or type_name in LAYER_CATALOG
                 else frozenset()
             )
-            bad = [p for p in props if allowed and p not in allowed]
+            bad = [p for p in props if allowed and p.lower() not in allowed]  # keys ignore case
             if bad:
                 result.errors.append(
                     f'createLayer("{type_name}") does not take {", ".join(sorted(set(bad)))}'
@@ -304,7 +338,11 @@ def validate(files: Dict[str, str], spec, bank=None) -> ValidationResult:
         for m, d in gen[cls].items()
         if m == "registerCustomLayers"
     )
-    for type_name in sorted(used - set(BUILTIN_TYPES) - base_reg - (core - set(LAYER_CATALOG))):
+    # nntrainer registers its own layer types; a type it has that is not one of
+    # the CausalLM layers in the bank is nntrainer's (newer checkouts moved
+    # lm_head and tie_word_embeddings there).
+    custom = set(spec.known_layer_types) or set(LAYER_CATALOG)
+    for type_name in sorted(used - set(BUILTIN_TYPES) - base_reg - (core - custom)):
         cls = _layer_class(type_name, spec)
         if type_name in new_types:
             match = re.search(
@@ -342,33 +380,50 @@ def validate(files: Dict[str, str], spec, bank=None) -> ValidationResult:
     # -- converter -----------------------------------------------------------
     conv = files.get("weight_converter.py")
     if conv is not None:
-        try:
-            tree = ast.parse(conv)
-        except SyntaxError as exc:
-            tree = None
-            result.errors.append(f"weight_converter.py is not valid Python: {exc}")
-        if (
-            tree is not None
-            and spec.converter_action == "write"
-            and not any(
-                isinstance(n, ast.FunctionDef)
-                and n.name.startswith("save_")
-                and n.name.endswith("_for_nntrainer")
-                for n in tree.body
-            )
-        ):
-            result.errors.append(
-                "weight_converter.py must define save_<model>_for_nntrainer(params, n_layers,"
-                " dtype, file) at module level (the verifier calls it)"
-            )
-        missing = []
-        for type_name in spec.tensors:
-            leaf = _module_name(type_name)
-            if leaf and leaf not in conv:
-                missing.append(type_name)
-        if missing and not spec.tensors_whole_model:
-            result.errors.append("weight_converter.py never handles: " + ", ".join(missing[:12]))
+        _check_converter(conv, spec, result, every_tensor=not spec.tensors_whole_model)
     return result
+
+
+def validate_converter(files: Dict[str, str], spec) -> ValidationResult:
+    """The checks of a weight converter Claude wrote on its own, for a model
+    whose C++ is copied from the bank (a whole-model match): it is there, is
+    valid Python, has the verifier's entry point and handles every tensor."""
+    result = ValidationResult()
+    conv = files.get("weight_converter.py")
+    if conv is None:
+        result.errors.append("missing weight_converter.py (the code bank has no converter to use)")
+    else:
+        _check_converter(conv, spec, result, every_tensor=True)
+    return result
+
+
+def _check_converter(conv: str, spec, result: ValidationResult, every_tensor: bool) -> None:
+    try:
+        tree = ast.parse(conv)
+    except SyntaxError as exc:
+        tree = None
+        result.errors.append(f"weight_converter.py is not valid Python: {exc}")
+    if (
+        tree is not None
+        and spec.converter_action == "write"
+        and not any(
+            isinstance(n, ast.FunctionDef)
+            and n.name.startswith("save_")
+            and n.name.endswith("_for_nntrainer")
+            for n in tree.body
+        )
+    ):
+        result.errors.append(
+            "weight_converter.py must define save_<model>_for_nntrainer(params, n_layers,"
+            " dtype, file) at module level (the verifier calls it)"
+        )
+    missing = []
+    for type_name in spec.tensors:
+        leaf = _module_name(type_name)
+        if leaf and leaf not in conv:
+            missing.append(type_name)
+    if missing and every_tensor:
+        result.errors.append("weight_converter.py never handles: " + ", ".join(missing[:12]))
 
 
 def _module_name(normalised: str) -> str:

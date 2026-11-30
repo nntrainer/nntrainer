@@ -23,12 +23,18 @@ Captured, so generation still works if models/ is not there:
 What counts as verified (the reuse rule): an entry is `verified` only if an
 upstream reference test exercises it -- test/unittest/models/
 unittest_causallm_*_reference.cpp, which compares nntrainer's output with HF
-transformers logits (fixture meta.json: logits_atol_fp32). Which methods a
-test exercises is worked out from the class hierarchy (the C++ final
-overrider of each method, plus base methods the overriders call explicitly).
-Everything else hand-written is `approved` (merged upstream, but no
-reference test covers it): usable as an example, never reused automatically.
-The workbench does not re-run those tests; the evidence records that.
+transformers logits (fixture meta.json: logits_atol_fp32) -- and the test's
+fixture was made with Hugging Face transformers (its meta.json records a
+transformers_version). A fixture made without it (LFM2's is a pure-PyTorch
+copy of nntrainer's own computation) does not count: what it exercises stays
+`approved` until the workbench's own Verify compares it with Hugging Face.
+Which methods a test exercises is worked out from the class hierarchy (the
+C++ final overrider of each method, plus base methods the overriders call
+explicitly). Everything else hand-written is `approved` (merged upstream, but
+no reference test covers it): usable as an example, never reused
+automatically. The workbench does not re-run those tests; the evidence
+records that. An entry the workbench's Verify proved against Hugging Face
+stays verified while its code is unchanged.
 
 Re-running is safe: unchanged entries are left alone, changed ones updated.
 Standard library only.
@@ -207,6 +213,16 @@ def _layout(features: Tuple[List[str], List[str]]) -> Tuple[List[str], List[str]
     return [f for f in req if f in LAYOUT_FEATURES], [f for f in sup if f in LAYOUT_FEATURES]
 
 
+#: Version of the capture rules above, kept in the bank's meta table. A bank
+#: captured under older rules is captured again (see agents/causallm_codegen.py).
+#: 2: a reference test counts only when its fixture was made with transformers.
+#: 3: registrations also from models/ (model_registry.cpp); a layer's own id
+#:    for a variant of the same type (rms_norm_gpu); layer properties read
+#:    from the layer headers.
+CAPTURE_RULES = 3
+CAPTURE_RULES_META = "capture_rules"
+
+
 class CaptureError(RuntimeError):
     """The CausalLM sources could not be captured."""
 
@@ -280,10 +296,15 @@ def capture(nntrainer_root: Path, bank: CodeBank) -> Dict[str, Any]:
     custom_types = {t for v in file_types.values() for t in v}
 
     # -- 2. registrations and reference tests ---------------------------------
-    registered = _registrations(cl_path / "main.cpp")
+    registered = _registrations(cl_path)
     tests_dir = root / "test" / "unittest" / "models"
     tested, fixtures, test_calls = _reference_tests(tests_dir, set(bases))
     atol = _fixture_atol(tests_dir / "causallm_reference", fixtures)
+    hf_based = {
+        test
+        for test, names in fixtures.items()
+        if names and all(_hf_fixture(tests_dir / "causallm_reference", n) for n in names)
+    }
 
     # -- 3. what the reference tests exercise --------------------------------
     # A method counts as tested only if it is reachable from what runs in the
@@ -347,11 +368,20 @@ def capture(nntrainer_root: Path, bank: CodeBank) -> Dict[str, Any]:
         entry.setdefault("origin", "models")
         entry.update(source="captured", **upstream)
         entry.setdefault("source_ref", ref)
-        if tests:
-            entry.update(status="verified", verification=verification(tests))
+        if tests & hf_based:
+            entry.update(status="verified", verification=verification(tests & hf_based))
         else:
             entry.update(status="approved", verification={})
-            not_verified.append(entry["id"])
+            if tests:
+                note = (
+                    f"Exercised by {', '.join(sorted(tests))}, whose fixture was not made with"
+                    " Hugging Face transformers (its meta.json has no transformers_version), so it"
+                    " is not verified until the workbench's Verify compares it with Hugging Face."
+                )
+                entry["notes"] = "\n".join(n for n in (entry.get("notes", ""), note) if n)
+            keep_workbench_verification(bank.get(entry["id"]), entry)
+            if entry["status"] != "verified":
+                not_verified.append(entry["id"])
         counts[bank.put(entry, actor="capture")] += 1
 
     # -- 4. framework ----------------------------------------------------------
@@ -484,10 +514,19 @@ def capture(nntrainer_root: Path, bank: CodeBank) -> Dict[str, Any]:
         for other, ofiles in stems.items():
             if layer_tests.get(other) and any(inc.search(t) for t in ofiles.values()):
                 layer_tests[stem] = layer_tests[stem] | layer_tests[other]
+    keys: Dict[str, str] = {}
+    for rel in [r for r in PROPERTY_HEADERS if (root / r).is_file()]:
+        keys.update(property_keys(_read(root / rel)))
+    for rel, text in sorted(src.items()):
+        if rel.endswith((".h", ".hpp")):
+            keys.update(property_keys(text))
+    layer_ids = _layer_ids(stems, file_types)
     for stem, files in sorted(stems.items()):
         types = sorted({t for rel in files for t in file_types.get(rel, [])})
         origin = "layers" if stem.startswith("layers/") else "models"
-        lid = f"layer:{types[0]}" if len(types) == 1 else f"layer:{stem.split('/')[-1]}"
+        lid = layer_ids[stem]
+        properties = sorted({p for rel, text in files.items() if rel.endswith((".h", ".hpp"))
+                             for p in layer_properties(text, keys)})
         put(
             {
                 "id": lid,
@@ -498,6 +537,7 @@ def capture(nntrainer_root: Path, bank: CodeBank) -> Dict[str, Any]:
                 "origin": origin,
                 "evidence": {
                     "layer_types": types,
+                    "properties": properties,
                     "created_by_exercised": (
                         sorted(set().union(*[type_users.get(t, set()) for t in types]))
                         if types
@@ -588,11 +628,30 @@ def capture(nntrainer_root: Path, bank: CodeBank) -> Dict[str, Any]:
         )
 
     core = ensure_core_layer_types(bank, root)
+    bank.set_meta(CAPTURE_RULES_META, CAPTURE_RULES)
     summary = {"nntrainer_root": str(root), "commit": ref, "bank": str(bank.path),
                "writes": dict(counts), "not_verified": sorted(not_verified), "stats": bank.stats(),
                "reference_tested_classes": {c: sorted(t) for c, t in sorted(tested.items())},
+               "reference_tests_not_from_hf": sorted(set(fixtures) - hf_based),
                "nntrainer_core_layer_types": len(core)}
     return summary
+
+
+def keep_workbench_verification(old: Optional[Dict[str, Any]], entry: Dict[str, Any]) -> None:
+    """A captured entry that the workbench's own Verify proved against Hugging
+    Face (method hf-logits) stays verified while its code is unchanged, so
+    capturing again never undoes that proof."""
+    if not old or old.get("status") != "verified":
+        return
+    if (old.get("verification") or {}).get("method") != "hf-logits":
+        return
+    if old.get("code", "") != entry.get("code", "") or old.get("files", {}) != entry.get(
+        "files", {}
+    ):
+        return
+    entry.update(
+        status="verified", verification=old["verification"], verified_at=old.get("verified_at", "")
+    )
 
 
 CORE_TYPES_META = "nntrainer_core_layer_types"
@@ -622,17 +681,72 @@ def _stem_key(rel: str) -> str:
     return re.sub(r"\.(h|hpp|cpp)$", "", rel)
 
 
-def _registrations(main_cpp: Path) -> Dict[str, str]:
-    """registerModel("Arch", ... make_unique<causallm::Class>) pairs."""
-    if not main_cpp.exists():
-        return {}
-    text = _read(main_cpp)
+def _registrations(cl_path: Path) -> Dict[str, str]:
+    """registerModel("Arch", ... make_unique<causallm::Class>) pairs, from main.cpp
+    and from models/ (newer checkouts register every model in
+    models/model_registry.cpp, which main.cpp calls)."""
+    sources = [cl_path / "main.cpp"] + sorted((cl_path / "models").rglob("*.cpp"))
     out = {}
-    for match in re.finditer(r'registerModel\(\s*"([^"]+)"(.*?)\);', text, re.S):
-        cls_match = re.search(r"make_unique<\s*causallm::(\w+)\s*>", match.group(2))
-        if cls_match:
-            out[match.group(1)] = cls_match.group(1)
+    for path in sources:
+        text = _read(path) if path.is_file() else ""
+        if "registerModel(" not in text:
+            continue
+        for match in re.finditer(r'registerModel\(\s*"([^"]+)"(.*?)\);', text, re.S):
+            cls_match = re.search(r"make_unique<\s*causallm::(\w+)\s*>", match.group(2))
+            if cls_match:
+                out[match.group(1)] = cls_match.group(1)
     return out
+
+
+#: Where nntrainer itself defines layer properties (class X { key = "..." }).
+PROPERTY_HEADERS = ("nntrainer/utils/base_properties.h", "nntrainer/layers/common_properties.h")
+
+
+def property_keys(text: str) -> Dict[str, str]:
+    """{property class name: its key} for the property classes defined in a
+    header: `class Epsilon ... { static constexpr const char *key = "epsilon"; }`."""
+    out: Dict[str, str] = {}
+    classes = [(m.start(), m.group(1)) for m in re.finditer(r"\bclass\s+(\w+)\b[^;{]*\{", text)]
+    for match in re.finditer(r'static\s+constexpr\s+const\s+char\s*\*\s*key\s*=\s*"([^"]+)"', text):
+        owner = [name for start, name in classes if start < match.start()]
+        if owner:
+            out.setdefault(owner[-1], match.group(1))
+    return out
+
+
+def layer_properties(header: str, keys: Dict[str, str]) -> List[str]:
+    """The property keys a layer accepts: the props classes listed in its
+    header's std::tuple<...> members, resolved through `keys` (lower case:
+    nntrainer matches keys without case, e.g. num_heads_KV)."""
+    found = set()
+    for match in re.finditer(r"std::tuple\s*<([^;]*?)>\s*\w+\s*;", header, re.S):
+        for name in re.findall(r"(?:\w+::)*(\w+)", match.group(1)):
+            if name in keys:
+                found.add(keys[name].lower())
+    return sorted(found)
+
+
+def _layer_ids(stems: Dict[str, Dict[str, str]], file_types: Dict[str, List[str]]
+               ) -> Dict[str, str]:
+    """{stem: bank id}. A layer is layer:<type>; when two files define the same
+    type (a GPU variant such as rms_norm_gpu), the one named after the type
+    keeps it and the other is layer:<its file name>, so neither overwrites the other."""
+    def own_type(stem):
+        types = sorted({t for rel in stems[stem] for t in file_types.get(rel, [])})
+        return types[0] if len(types) == 1 else None
+
+    by_type: Dict[str, List[str]] = defaultdict(list)
+    for stem in stems:
+        if own_type(stem):
+            by_type[own_type(stem)].append(stem)
+    ids = {}
+    for stem in stems:
+        layer_type, name = own_type(stem), stem.split("/")[-1]
+        rivals = by_type.get(layer_type, [])
+        keeper = next((s for s in rivals if s.split("/")[-1] == layer_type),
+                      min(rivals, key=lambda s: (len(s), s)) if rivals else None)
+        ids[stem] = f"layer:{layer_type}" if layer_type and stem == keeper else f"layer:{name}"
+    return ids
 
 
 # pylint: disable-next=too-many-locals
@@ -707,6 +821,16 @@ def _reference_tests(tests_dir: Path, known_classes: Set[str]
         fixtures[path.name] = sorted(set(re.findall(r'"([a-z0-9_]+_tiny)"', text)))
         calls[path.name] = _calls_made(text) | helpers
     return tested, fixtures, calls
+
+
+def _hf_fixture(fixture_dir: Path, name: str) -> bool:
+    """True when the fixture was made with Hugging Face transformers (its
+    meta.json records the transformers_version it was made with)."""
+    meta = fixture_dir / name / "meta.json"
+    try:
+        return bool(json.loads(_read(meta)).get("transformers_version"))
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def _fixture_atol(fixture_dir: Path, fixtures: Dict[str, List[str]]) -> Optional[float]:

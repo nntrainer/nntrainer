@@ -36,7 +36,7 @@ for p in (_ENGINE_ROOT, os.path.dirname(os.path.abspath(__file__))):
 import test_checklist as tc  # noqa: E402  (configs, tensor builders, captured bank)
 from knowledge import checklist as ck  # noqa: E402
 from knowledge import codegen as cg  # noqa: E402
-from knowledge.codegen_validator import _body_of, validate  # noqa: E402
+from knowledge.codegen_validator import _base_registered_types, _body_of, validate  # noqa: E402
 
 _TMP = tempfile.mkdtemp(prefix="codegen_test_")
 atexit.register(lambda: shutil.rmtree(_TMP, ignore_errors=True))
@@ -243,7 +243,9 @@ def test_validator_checks_layer_types_properties_names_and_registration():
     assert any('unknown layer type "rotary_magic"' in e for e in errors), errors
     assert any('does not take feature_size' in e for e in errors), errors
     assert any('createLayer("addition", ...) has no withKey("name"' in e for e in errors), errors
-    assert any("ReshapedRMSNormLayer is not registered" in e for e in errors), errors
+    # Newer checkouts register reshaped_rms_norm in Transformer itself.
+    unregistered = any("ReshapedRMSNormLayer is not registered" in e for e in errors)
+    assert unregistered == ("reshaped_rms_norm" not in _base_registered_types(bank)), errors
 
 
 def test_validator_checks_class_layout_and_constructor_order():

@@ -26,6 +26,7 @@ import threading
 from typing import Any, Optional
 
 from api.adapters.base import ArchitectureAdapter
+from api.adapters.lfm2 import Lfm2Adapter
 from api.adapters.llama import LlamaAdapter
 from api.adapters.mistral import MistralAdapter
 from api.adapters.qwen2 import Qwen2Adapter
@@ -38,6 +39,7 @@ _ADAPTERS: list[ArchitectureAdapter] = [
     Qwen2Adapter(),
     MistralAdapter(),
     LlamaAdapter(),
+    Lfm2Adapter(),
 ]
 
 

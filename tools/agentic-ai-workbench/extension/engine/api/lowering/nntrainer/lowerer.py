@@ -20,8 +20,16 @@ use.
 This graph is the authoritative model structure: nothing downstream re-derives
 structure from generated text (see converters/cpp_generator.py and
 agents/graph_views.py, both of which consume this graph directly).
+
+A short-convolution layer (LFM2) is lowered the way upstream's
+Lfm2Transformer::createConvBlock builds it: rms_norm -> fully_connected
+(in_proj) -> split into B, C, x -> custom_multiply (B * x) -> causal_conv1d
+-> custom_multiply (C * conv) -> fully_connected (out_proj) -> residual add,
+then the same norm + MLP + residual add as an attention layer.
 """
 from __future__ import annotations
+
+from typing import Optional
 
 from api.graph.graph import Graph
 from api.graph.node import GraphNode
@@ -68,6 +76,8 @@ class NNTrainerLowerer:
         graph.metadata["uniform_layers"] = self.model_ir.uniform_layer_signature() is not None
         graph.metadata["architecture"] = self.model_ir.architecture
         graph.metadata["num_layers"] = len(self.model_ir.decoder_layers)
+        graph.metadata["hybrid"] = self.model_ir.is_hybrid
+        graph.metadata["layer_kinds"] = [layer.kind for layer in self.model_ir.decoder_layers]
 
         builder = ThreadSafeGraphBuilder(graph)
 
@@ -101,6 +111,8 @@ class NNTrainerLowerer:
     def _lower_decoder_layer(
         self, builder: ThreadSafeGraphBuilder, layer: DecoderLayerIR, hidden: GraphNode
     ) -> GraphNode:
+        if layer.conv is not None:
+            return self._lower_conv_layer(builder, layer, hidden)
         group_id = f"decoder_{layer.index}"
         template_id = f"{self.model_ir.architecture}_decoder"
         residual = hidden
@@ -127,6 +139,83 @@ class NNTrainerLowerer:
             builder, residual, mlp_out, group_id, template_id, "mlp_residual"
         )
         return after_mlp
+
+    # pylint: disable-next=too-many-locals
+    def _lower_conv_layer(
+        self, builder: ThreadSafeGraphBuilder, layer: DecoderLayerIR, hidden: GraphNode
+    ) -> GraphNode:
+        """A short-convolution layer, as Lfm2Transformer::createConvBlock builds it."""
+        group_id = f"decoder_{layer.index}"
+        template_id = f"{self.model_ir.architecture}_conv_decoder"
+        conv = layer.conv
+        width = conv.channels
+
+        normed = self._lower_norm(
+            builder, layer.input_norm, hidden, group_id, template_id, "input_norm"
+        )
+        in_proj = self._lower_projection(
+            builder, conv.in_proj, normed, group_id, template_id, "in_proj", semantic_type="conv"
+        )
+        split = builder.add_node(GraphNode(
+            name=f"{conv.source_name}.chunk", node_type="split", semantic_type="conv",
+            group_id=group_id, template_id=f"{template_id}.split", status="supported",
+            supported=True, attributes={"axis": 3, "split_number": 3, "outputs": "B, C, x"},
+            input_shape=(SEQ, conv.in_proj.output_size), output_shape=(SEQ, width),
+        ))
+        builder.connect(in_proj, split)
+        b_times_x = self._conv_multiply(
+            builder, conv, "bx_mul", "B * x", [split], group_id, template_id
+        )
+        kernel = builder.add_node(GraphNode(
+            name=f"{conv.source_name}.conv", node_type="causal_conv1d", semantic_type="conv",
+            group_id=group_id, template_id=f"{template_id}.conv", status="supported",
+            supported=True,
+            attributes={
+                "kernel_size": conv.kernel_size,
+                "channels": width,
+                "state": f"the last {conv.kernel_size - 1} tokens, kept inside the layer",
+                "weight_layout": f"[{conv.kernel_size}, {width}] in nntrainer, current token"
+                " first (Hugging Face's taps reversed)",
+            },
+            weight_name=conv.conv_weight_name,
+            weight_shape=(width, 1, conv.kernel_size),
+            parameter_count=width * conv.kernel_size + (width if conv.bias else 0),
+            input_shape=(SEQ, width), output_shape=(SEQ, width),
+            source_node_ids=[f"{conv.source_name}.conv"],
+        ))
+        builder.connect(b_times_x, kernel)
+        c_times_conv = self._conv_multiply(
+            builder, conv, "cy_mul", "C * conv(B * x)", [split, kernel], group_id, template_id
+        )
+        out_proj = self._lower_projection(
+            builder, conv.out_proj, c_times_conv, group_id, template_id, "out_proj",
+            semantic_type="conv",
+        )
+        after_conv = self._lower_residual_add(
+            builder, hidden, out_proj, group_id, template_id, "conv_residual"
+        )
+        post_normed = self._lower_norm(
+            builder, layer.post_attention_norm, after_conv, group_id, template_id, "ffn_norm"
+        )
+        mlp_out = self._lower_mlp(builder, layer.mlp, post_normed, group_id, template_id)
+        return self._lower_residual_add(
+            builder, after_conv, mlp_out, group_id, template_id, "mlp_residual"
+        )
+
+    @staticmethod
+    # pylint: disable-next=too-many-arguments
+    def _conv_multiply(
+        builder, conv, tag, what, inputs, group_id, template_id
+    ) -> GraphNode:
+        node = builder.add_node(GraphNode(
+            name=f"{conv.source_name}.{tag}", node_type="custom_multiply", semantic_type="conv",
+            group_id=group_id, template_id=f"{template_id}.{tag}", status="supported",
+            supported=True, attributes={"multiplies": what},
+            input_shape=(SEQ, conv.channels), output_shape=(SEQ, conv.channels),
+        ))
+        for src in inputs:
+            builder.connect(src, node)
+        return node
 
     @staticmethod
     def _lower_norm(  # pylint: disable=too-many-arguments
@@ -164,13 +253,14 @@ class NNTrainerLowerer:
     @staticmethod
     # pylint: disable-next=too-many-arguments
     def _lower_projection(
-        builder, proj, inp: GraphNode, group_id, template_id, tag, layer_type="fully_connected"
+        builder, proj, inp: GraphNode, group_id, template_id, tag, layer_type="fully_connected",
+        semantic_type: Optional[str] = None,
     ) -> GraphNode:
         weight_shape, params = _projection_weight(proj)
         node = builder.add_node(GraphNode(
             name=proj.source_name,
             node_type=layer_type,
-            semantic_type="attention" if "attn" in proj.source_name else "mlp",
+            semantic_type=semantic_type or ("attention" if "attn" in proj.source_name else "mlp"),
             group_id=group_id,
             template_id=f"{template_id}.{tag}",
             status="supported",

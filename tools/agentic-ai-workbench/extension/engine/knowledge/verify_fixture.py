@@ -93,6 +93,23 @@ class FixtureError(RuntimeError):
     """The reference fixture could not be built."""
 
 
+#: Config keys that repeat hidden_size under another name (LFM2: conv_dim,
+#: conv_dim_out, block_dim); they shrink with it.
+_HIDDEN_ALIASES = ("n_embd", "d_model", "hidden_dim", "embed_dim", "conv_dim", "conv_dim_out",
+                   "block_dim")
+
+
+def _tiny_ffn(cfg: Dict[str, Any]) -> int:
+    """The tiny model's feed-forward size: INTER, rounded up to the config's
+    block_multiple_of when it has one (LFM2), as the real size is. Hugging Face
+    rounds to that multiple only when block_auto_adjust_ff_dim is on and
+    upstream's Lfm2CausalLM always does; on a multiple both give the same size."""
+    multiple = cfg.get("block_multiple_of")
+    if isinstance(multiple, int) and not isinstance(multiple, bool) and multiple > 1:
+        return multiple * -(-INTER // multiple)
+    return INTER
+
+
 def _diverse(values: List[Any], count: int) -> List[Any]:
     """n entries of a per-layer list, covering each distinct value once first."""
     picked, seen = [], set()
@@ -150,15 +167,18 @@ def shrink_config(cfg: Dict[str, Any], layers: int = 2) -> Dict[str, Any]:
     )
     if "head_dim" in cfg:
         tiny_cfg["head_dim"] = head_dim
+    ffn = _tiny_ffn(cfg)
     for key, val in cfg.items():
         if not isinstance(val, int) or isinstance(val, bool):
             continue
-        if key == "intermediate_size":
-            tiny_cfg[key] = INTER
+        if key in ("intermediate_size", "block_ff_dim"):  # block_ff_dim: LFM2's name for it
+            tiny_cfg[key] = ffn
         elif "intermediate_size" in key:  # moe_/shared_expert_intermediate_size
             tiny_cfg[key] = MOE_INTER
-        elif key in ("n_embd", "d_model", "hidden_dim", "embed_dim") and val == o_hidden:
+        elif key in _HIDDEN_ALIASES and val == o_hidden:
             tiny_cfg[key] = HIDDEN
+        elif key == "num_heads" and val == o_heads:  # LFM2 repeats num_attention_heads
+            tiny_cfg[key] = HEADS
         elif key == "query_pre_attn_scalar" and val == o_head_dim:
             tiny_cfg[key] = head_dim
         elif key in ("num_experts", "num_local_experts", "n_routed_experts"):
@@ -187,7 +207,25 @@ def shrink_config(cfg: Dict[str, Any], layers: int = 2) -> Dict[str, Any]:
             tiny_cfg[key] = _diverse(val, layers)
         elif key in ("mlp_only_layers",) and isinstance(val, list):
             tiny_cfg[key] = [i for i in val if isinstance(i, int) and i < layers]
+    if isinstance(cfg.get("full_attn_idxs"), list):
+        tiny_cfg["full_attn_idxs"] = _tiny_attention_indices(cfg, tiny_cfg, layers)
     return tiny_cfg
+
+
+def _tiny_attention_indices(
+    cfg: Dict[str, Any], tiny_cfg: Dict[str, Any], layers: int
+) -> List[int]:
+    """LFM2's attention layers by index (its config class derives layer_types
+    from them), kept in step with the tiny model's layers: one of each kind."""
+    if isinstance(tiny_cfg.get("layer_types"), list):
+        kinds = tiny_cfg["layer_types"]
+    else:
+        idxs = cfg["full_attn_idxs"]
+        kinds = _diverse(
+            ["full_attention" if i in idxs else "conv" for i in range(cfg["num_hidden_layers"])],
+            layers,
+        )
+    return [i for i, kind in enumerate(kinds) if kind != "conv"]
 
 
 def _load_converter(path: pathlib.Path):

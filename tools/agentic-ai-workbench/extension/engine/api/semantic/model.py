@@ -173,23 +173,76 @@ class MLPIR:
 
 
 @dataclass
+# pylint: disable-next=too-many-instance-attributes
+class ShortConvIR:
+    """A gated short convolution (LFM2's conv block): in_proj makes B, C and x;
+    B * x goes through a depthwise causal convolution over the last
+    `kernel_size` tokens, the result is multiplied by C and out_proj maps it
+    back to the hidden size."""
+    source_name: str
+    in_proj: ProjectionIR
+    out_proj: ProjectionIR
+    channels: int
+    kernel_size: int
+    bias: bool = False
+    conv_weight_name: str = ""
+
+    def to_dict(self) -> dict:
+        """The conv block as JSON-ready data."""
+        return {
+            "source_name": self.source_name,
+            "in_proj": self.in_proj.to_dict(),
+            "out_proj": self.out_proj.to_dict(),
+            "channels": self.channels,
+            "kernel_size": self.kernel_size,
+            "bias": self.bias,
+            "conv_weight_name": self.conv_weight_name,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Optional[dict]) -> Optional["ShortConvIR"]:
+        """A conv block from to_dict() data, or None."""
+        if not data:
+            return None
+        return cls(
+            source_name=data["source_name"],
+            in_proj=ProjectionIR.from_dict(data["in_proj"]),
+            out_proj=ProjectionIR.from_dict(data["out_proj"]),
+            channels=data["channels"],
+            kernel_size=data["kernel_size"],
+            bias=data.get("bias", False),
+            conv_weight_name=data.get("conv_weight_name", ""),
+        )
+
+
+@dataclass
 class DecoderLayerIR:
-    """One decoder layer: its norms, attention and feed-forward block."""
+    """One decoder layer: its norms, its token mixer (attention, or a short
+    convolution in hybrid models such as LFM2) and its feed-forward block."""
     index: int
     input_norm: NormIR
-    attention: AttentionIR
+    attention: Optional[AttentionIR]
     post_attention_norm: NormIR
     mlp: MLPIR
+    conv: Optional[ShortConvIR] = None
+
+    @property
+    def kind(self) -> str:
+        """"conv" for a short-convolution layer, else "attention"."""
+        return "conv" if self.conv is not None else "attention"
 
     def to_dict(self) -> dict:
         """The decoder layer as JSON-ready data."""
-        return {
+        data = {
             "index": self.index,
             "input_norm": self.input_norm.to_dict(),
-            "attention": self.attention.to_dict(),
+            "attention": self.attention.to_dict() if self.attention is not None else None,
             "post_attention_norm": self.post_attention_norm.to_dict(),
             "mlp": self.mlp.to_dict(),
         }
+        if self.conv is not None:
+            data["conv"] = self.conv.to_dict()
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "DecoderLayerIR":
@@ -197,9 +250,10 @@ class DecoderLayerIR:
         return cls(
             index=data["index"],
             input_norm=NormIR.from_dict(data["input_norm"]),
-            attention=AttentionIR.from_dict(data["attention"]),
+            attention=AttentionIR.from_dict(data["attention"]) if data.get("attention") else None,
             post_attention_norm=NormIR.from_dict(data["post_attention_norm"]),
             mlp=MLPIR.from_dict(data["mlp"]),
+            conv=ShortConvIR.from_dict(data.get("conv")),
         )
 
     def structural_signature(self) -> tuple:
@@ -212,8 +266,26 @@ class DecoderLayerIR:
         function would silently generate wrong C++, whereas failing to
         fold two genuinely-identical layers only costs a few extra
         lines of unrolled code."""
-        attn = self.attention
         mlp_ir = self.mlp
+        mlp_sig = (
+            mlp_ir.gated, mlp_ir.activation,
+            mlp_ir.gate_proj.output_size if mlp_ir.gate_proj else None,
+            mlp_ir.gate_proj.input_size if mlp_ir.gate_proj else None,
+            mlp_ir.gate_proj.bias if mlp_ir.gate_proj else None,
+            mlp_ir.up_proj.output_size, mlp_ir.up_proj.input_size, mlp_ir.up_proj.bias,
+            mlp_ir.down_proj.output_size, mlp_ir.down_proj.input_size, mlp_ir.down_proj.bias,
+        )
+        norms_sig = (
+            self.input_norm.norm_type, self.input_norm.epsilon, self.input_norm.reshaped,
+            self.post_attention_norm.norm_type, self.post_attention_norm.epsilon,
+            self.post_attention_norm.reshaped,
+        )
+        if self.conv is not None:
+            conv = self.conv
+            return ("conv", conv.in_proj.output_size, conv.in_proj.input_size, conv.in_proj.bias,
+                    conv.out_proj.output_size, conv.out_proj.input_size, conv.out_proj.bias,
+                    conv.channels, conv.kernel_size, conv.bias) + norms_sig + mlp_sig
+        attn = self.attention
         return (
             attn.q_proj.output_size, attn.k_proj.output_size,
             attn.v_proj.output_size, attn.o_proj.output_size,
@@ -224,16 +296,7 @@ class DecoderLayerIR:
             attn.q_norm is not None, attn.k_norm is not None,
             attn.rope_theta, attn.max_position_embeddings, attn.sliding_window,
             attn.causal, attn.use_kv_cache,
-            self.input_norm.norm_type, self.input_norm.epsilon, self.input_norm.reshaped,
-            self.post_attention_norm.norm_type, self.post_attention_norm.epsilon,
-            self.post_attention_norm.reshaped,
-            mlp_ir.gated, mlp_ir.activation,
-            mlp_ir.gate_proj.output_size if mlp_ir.gate_proj else None,
-            mlp_ir.gate_proj.input_size if mlp_ir.gate_proj else None,
-            mlp_ir.gate_proj.bias if mlp_ir.gate_proj else None,
-            mlp_ir.up_proj.output_size, mlp_ir.up_proj.input_size, mlp_ir.up_proj.bias,
-            mlp_ir.down_proj.output_size, mlp_ir.down_proj.input_size, mlp_ir.down_proj.bias,
-        )
+        ) + norms_sig + mlp_sig
 
 
 @dataclass
@@ -280,6 +343,12 @@ class CausalLMIR:
             lm_head_name=data["lm_head_name"],
             tied_embeddings=data.get("tied_embeddings", False),
         )
+
+    @property
+    def is_hybrid(self) -> bool:
+        """True when some decoder layers are short convolutions (LFM2): the
+        layers are of two kinds, so no single generated layer method fits all."""
+        return any(layer.conv is not None for layer in self.decoder_layers)
 
     def uniform_layer_signature(self) -> Optional[tuple]:
         """Returns the shared structural signature if every decoder layer

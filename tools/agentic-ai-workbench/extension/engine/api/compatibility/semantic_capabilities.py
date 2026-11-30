@@ -29,11 +29,38 @@ def describe(model_ir: CausalLMIR) -> dict:
     if not model_ir.decoder_layers:
         return {}
 
-    layer = model_ir.decoder_layers[0]
-    attn = layer.attention
-    mlp = layer.mlp
+    # A hybrid model's layers are of two kinds: describe the first of each.
+    layer = next((l for l in model_ir.decoder_layers if l.attention is not None), None)
+    conv_layer = next((l for l in model_ir.decoder_layers if l.conv is not None), None)
+    report = {}
+    if layer is not None:
+        report.update(_attention(layer))
+    if conv_layer is not None:
+        conv = conv_layer.conv
+        kinds = [l.kind for l in model_ir.decoder_layers]
+        report["short_convolution"] = {
+            "layers": f"{kinds.count('conv')} of {len(kinds)} (the others are attention)",
+            "causal_conv1d": (
+                f"custom registered layer (causal_conv1d, kernel {conv.kernel_size}, depthwise)"
+            ),
+            "conv_state": f"the last {conv.kernel_size - 1} tokens, kept inside the layer",
+            "gating": "custom registered layer (custom_multiply: B * x before, C * conv after)",
+        }
+        layer = layer or conv_layer
+    report["normalization"] = {
+        "input_norm": layer.input_norm.norm_type,
+        "post_attention_norm": layer.post_attention_norm.norm_type,
+    }
+    report["mlp"] = {
+        "gated": "supported (SwiGLU-style gate * up)" if layer.mlp.gated else "not gated",
+        "activation": layer.mlp.activation,
+    }
+    return report
 
-    report = {
+
+def _attention(layer) -> dict:
+    attn = layer.attention
+    return {
         "attention": {
             "multi_head_attention": "supported by mha_core",
             "grouped_query_attention": (
@@ -54,13 +81,4 @@ def describe(model_ir: CausalLMIR) -> dict:
                 else "not used by this model"
             ),
         },
-        "normalization": {
-            "input_norm": layer.input_norm.norm_type,
-            "post_attention_norm": layer.post_attention_norm.norm_type,
-        },
-        "mlp": {
-            "gated": "supported (SwiGLU-style gate * up)" if mlp.gated else "not gated",
-            "activation": mlp.activation,
-        },
     }
-    return report

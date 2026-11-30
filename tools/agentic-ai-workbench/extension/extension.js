@@ -930,7 +930,13 @@ async function sendChat(context, message) {
 // ---------------------------------------------------------------------
 
 const DEFAULT_PYTHON_SETTINGS = new Set(["", "python3", "python"]);
-const CORE_IMPORTS = "import torch, transformers, huggingface_hub, safetensors";
+// The import check also asks for transformers 4.54 or newer (the first with
+// LFM2), so Check Env upgrades an older environment (requirements.txt has the
+// same minimum).
+const CORE_IMPORTS =
+  "import torch, transformers, huggingface_hub, safetensors; " +
+  "assert tuple(int(p) for p in transformers.__version__.split('.')[:2]) >= (4, 54), " +
+  "'transformers ' + transformers.__version__ + ' is older than 4.54'";
 const TORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu";
 let discoveredPython = null;
 
@@ -1122,7 +1128,7 @@ async function ensureEnvironment(explicit) {
     const probe = await probePython([configured]);
     const choice = await vscode.window.showWarningMessage(
       probe
-        ? `The Python in aiCompilerWorkbench.pythonPath (${configured}, ${probe.v.join(".")}) is missing torch/transformers. ` +
+        ? `The Python in aiCompilerWorkbench.pythonPath (${configured}, ${probe.v.join(".")}) is missing torch or transformers 4.54+. ` +
           "Install them into it, or let the workbench use its own environment?"
         : `aiCompilerWorkbench.pythonPath is "${configured}", which does not run. Let the workbench set up its own environment?`,
       ...(probe ? ["Install into this Python"] : []),
@@ -1142,7 +1148,7 @@ async function ensureEnvironment(explicit) {
 
   const venv = managedVenvDir();
   const choice = await vscode.window.showWarningMessage(
-    `The workbench needs torch and transformers. Set up its own Python environment in ${venv}? ` +
+    `The workbench needs torch and transformers 4.54+. Set up its own Python environment in ${venv}? ` +
       "(one-time, about 1 GB download; your other Python installs are not touched)",
     "Set up now",
     "Cancel"

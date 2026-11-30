@@ -62,6 +62,7 @@ from .checklist import read_safetensors_header
 from . import docker_host
 from .preflight import memory_fix
 from .codegen import CodegenError
+from .codegen import config_for_upstream
 from .codegen import load_review
 
 Log = Callable[[str], None]
@@ -234,9 +235,15 @@ def checkpoint_bytes_fp32(model_dir: Path) -> int:
 
 
 def kv_cache_bytes(config: dict, max_seq: int) -> int:
-    """Memory the KV cache needs for `max_seq` tokens."""
+    """Memory the KV cache needs for `max_seq` tokens. Only attention layers have
+    one (LFM2's convolution layers keep two tokens inside the layer)."""
     cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
-    layers = int(cfg.get("num_hidden_layers") or 0)
+    kinds = config_for_upstream(cfg)[0].get("layer_types")
+    layers = (
+        sum(1 for kind in kinds if kind != "conv")
+        if isinstance(kinds, list)
+        else int(cfg.get("num_hidden_layers") or 0)
+    )
     heads = int(cfg.get("num_attention_heads") or 0)
     kv_heads = int(cfg.get("num_key_value_heads") or heads)
     head_dim = int(cfg.get("head_dim") or ((cfg.get("hidden_size") or 0) // heads if heads else 0))
@@ -340,6 +347,14 @@ def prepare_run_dir(
         src = model_dir / name
         if src.is_file():
             shutil.copyfile(src, run_dir / name)
+    if (run_dir / "config.json").is_file():
+        # The keys Hugging Face derives when it loads the config, under the
+        # names upstream's C++ reads (as in the generated res/config.json).
+        config, changed = config_for_upstream(
+            json.loads((run_dir / "config.json").read_text(encoding="utf-8"))
+        )
+        if changed:
+            (run_dir / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
     res = Path(review["out_dir"]) / "res" / "nntr_config.json"
     nntr = json.loads(res.read_text(encoding="utf-8")) if res.is_file() else {}
     nntr.update(

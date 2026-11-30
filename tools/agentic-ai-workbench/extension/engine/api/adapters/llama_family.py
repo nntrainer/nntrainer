@@ -33,7 +33,8 @@ from api.semantic.model import (
 )
 
 
-def _linear_projection(source_name: str, module) -> ProjectionIR:
+def linear_projection(source_name: str, module) -> ProjectionIR:
+    """The IR of an nn.Linear module (sizes from its attributes or its weight)."""
     out_features = getattr(module, "out_features", None)
     in_features = getattr(module, "in_features", None)
     weight = getattr(module, "weight", None)
@@ -50,9 +51,10 @@ def _linear_projection(source_name: str, module) -> ProjectionIR:
     )
 
 
-def _rms_norm(
+def rms_norm_ir(
     source_name: str, module, feature_size: int, default_eps: float, *, reshaped: bool = False
 ) -> NormIR:
+    """The IR of an RMSNorm module (its epsilon, else `default_eps`)."""
     return NormIR(
         source_name=source_name,
         norm_type="rms_norm",
@@ -60,6 +62,16 @@ def _rms_norm(
         epsilon=float(getattr(module, "variance_epsilon", getattr(module, "eps", default_eps))),
         reshaped=reshaped,
     )
+
+
+def rope_theta(config: Any, default: float = 10000.0) -> float:
+    """The RoPE base: config.rope_theta, or rope_parameters["rope_theta"] where
+    newer transformers versions keep it."""
+    theta = getattr(config, "rope_theta", None)
+    if theta is None:
+        params = getattr(config, "rope_parameters", None)
+        theta = params.get("rope_theta") if isinstance(params, dict) else None
+    return float(theta if theta is not None else default)
 
 
 class LlamaFamilyAdapter(ArchitectureAdapter):
@@ -84,7 +96,7 @@ class LlamaFamilyAdapter(ArchitectureAdapter):
             num_layers=num_layers,
             embedding_name="model.embed_tokens",
             decoder_layers=layers,
-            final_norm=_rms_norm("model.norm", model.norm, hidden_size, eps),
+            final_norm=rms_norm_ir("model.norm", model.norm, hidden_size, eps),
             lm_head_name="lm_head",
             tied_embeddings=bool(getattr(config, "tie_word_embeddings", False)),
         )
@@ -95,11 +107,11 @@ class LlamaFamilyAdapter(ArchitectureAdapter):
         prefix = f"model.layers.{index}"
         return DecoderLayerIR(
             index=index,
-            input_norm=_rms_norm(
+            input_norm=rms_norm_ir(
                 f"{prefix}.input_layernorm", decoder.input_layernorm, hidden_size, eps,
             ),
             attention=self._build_attention(index, decoder.self_attn, config, hidden_size, eps),
-            post_attention_norm=_rms_norm(
+            post_attention_norm=rms_norm_ir(
                 f"{prefix}.post_attention_layernorm",
                 decoder.post_attention_layernorm,
                 hidden_size,
@@ -125,22 +137,22 @@ class LlamaFamilyAdapter(ArchitectureAdapter):
         # that distinction is exactly what tells the lowerer to emit
         # nntrainer's "reshaped_rms_norm" layer instead of plain "rms_norm".
         if getattr(attn, "q_norm", None) is not None:
-            q_norm = _rms_norm(f"{prefix}.q_norm", attn.q_norm, head_dim, eps, reshaped=True)
+            q_norm = rms_norm_ir(f"{prefix}.q_norm", attn.q_norm, head_dim, eps, reshaped=True)
         if getattr(attn, "k_norm", None) is not None:
-            k_norm = _rms_norm(f"{prefix}.k_norm", attn.k_norm, head_dim, eps, reshaped=True)
+            k_norm = rms_norm_ir(f"{prefix}.k_norm", attn.k_norm, head_dim, eps, reshaped=True)
 
         return AttentionIR(
             source_name=prefix,
-            q_proj=_linear_projection(f"{prefix}.q_proj", attn.q_proj),
-            k_proj=_linear_projection(f"{prefix}.k_proj", attn.k_proj),
-            v_proj=_linear_projection(f"{prefix}.v_proj", attn.v_proj),
-            o_proj=_linear_projection(f"{prefix}.o_proj", attn.o_proj),
+            q_proj=linear_projection(f"{prefix}.q_proj", attn.q_proj),
+            k_proj=linear_projection(f"{prefix}.k_proj", attn.k_proj),
+            v_proj=linear_projection(f"{prefix}.v_proj", attn.v_proj),
+            o_proj=linear_projection(f"{prefix}.o_proj", attn.o_proj),
             num_heads=num_heads,
             num_kv_heads=num_kv_heads,
             head_dim=head_dim,
             q_norm=q_norm,
             k_norm=k_norm,
-            rope_theta=float(getattr(config, "rope_theta", 10000.0)),
+            rope_theta=rope_theta(config),
             max_position_embeddings=getattr(config, "max_position_embeddings", None),
             sliding_window=getattr(config, "sliding_window", None),
             causal=True,
@@ -155,12 +167,12 @@ class LlamaFamilyAdapter(ArchitectureAdapter):
         activation = str(getattr(config, "hidden_act", "silu"))
         return MLPIR(
             source_name=prefix,
-            up_proj=_linear_projection(f"{prefix}.up_proj", mlp.up_proj),
-            down_proj=_linear_projection(f"{prefix}.down_proj", mlp.down_proj),
+            up_proj=linear_projection(f"{prefix}.up_proj", mlp.up_proj),
+            down_proj=linear_projection(f"{prefix}.down_proj", mlp.down_proj),
             activation=activation,
             gated=gate_proj is not None,
             gate_proj=(
-                _linear_projection(f"{prefix}.gate_proj", gate_proj)
+                linear_projection(f"{prefix}.gate_proj", gate_proj)
                 if gate_proj is not None
                 else None
             ),

@@ -203,19 +203,43 @@ def build_cpp_graph(cpp_code: str) -> dict:
 
 _EXPAND_THRESHOLD = 3
 
+#: How a collapsed layer box is labelled, by layer kind.
+_LAYER_LABEL = {"attention": "Decoder Layer", "conv": "Conv Layer"}
+
 #: Placeholder for the token-count dimension in display shapes.
 SEQ = "seq"
 
 
-def collapsed_layer_indices(indices) -> set:
+def collapsed_layer_indices(indices, kinds: Optional[dict] = None) -> set:
     """Decoder layers drawn as a single collapsed box: every layer except
     the first and the last, once there are more than _EXPAND_THRESHOLD.
+    `kinds` ({index: "attention" | "conv"}) keeps the first layer of each
+    kind expanded too, so a hybrid model (LFM2) shows one of each.
     Both view builders and the mapping table use this, so the two panes
     always collapse exactly the same layers."""
     ordered = sorted(indices)
     if len(ordered) <= _EXPAND_THRESHOLD:
         return set()
-    return set(ordered[1:-1])
+    keep = {ordered[0], ordered[-1]}
+    first_of_kind: dict = {}
+    for index in ordered:
+        first_of_kind.setdefault((kinds or {}).get(index, "attention"), index)
+    keep |= set(first_of_kind.values())
+    return set(ordered) - keep
+
+
+def _layer_kinds_of(groups: dict) -> dict:
+    """{layer index: "conv" | "attention"} of lowered decoder groups
+    ({"decoder_<i>": [nodes]}, nodes as GraphNode objects or exported dicts)."""
+    def node_type(node):
+        return node.get("node_type") if isinstance(node, dict) else node.node_type
+    return {
+        int(gid.split("_", 1)[1]): (
+            "conv" if any(node_type(n) == "causal_conv1d" for n in members) else "attention"
+        )
+        for gid, members in groups.items()
+        if gid.startswith("decoder_")
+    }
 
 
 def _weight_info(name, shape, params, dtype=None, note=None) -> Optional[dict]:
@@ -253,13 +277,20 @@ def _norm_attrs(norm) -> dict:
 
 
 def _layer_param_count(layer) -> int:
-    attn, mlp = layer.attention, layer.mlp
-    projections = [attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj, mlp.up_proj, mlp.down_proj]
+    attn, mlp, conv = layer.attention, layer.mlp, layer.conv
+    projections = [mlp.up_proj, mlp.down_proj]
+    norms = [layer.input_norm, layer.post_attention_norm]
+    extra = 0
+    if conv is not None:
+        projections += [conv.in_proj, conv.out_proj]
+        extra = conv.channels * conv.kernel_size + (conv.channels if conv.bias else 0)
+    else:
+        projections += [attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj]
+        norms += [attn.q_norm, attn.k_norm]
     if mlp.gate_proj is not None:
         projections.append(mlp.gate_proj)
-    norms = [layer.input_norm, layer.post_attention_norm, attn.q_norm, attn.k_norm]
     return (sum(_proj_shape_params(p)[1] for p in projections)
-            + sum(n.feature_size for n in norms if n is not None))
+            + sum(n.feature_size for n in norms if n is not None) + extra)
 
 
 # pylint: disable-next=too-many-locals
@@ -308,20 +339,25 @@ def build_model_graph_view(model_ir, default_dtype: Optional[str] = None) -> dic
         ),
     )["id"]
 
-    collapsed = collapsed_layer_indices(layer.index for layer in model_ir.decoder_layers)
+    collapsed = collapsed_layer_indices(
+        (layer.index for layer in model_ir.decoder_layers),
+        {layer.index: layer.kind for layer in model_ir.decoder_layers},
+    )
     for layer in model_ir.decoder_layers:
         i = layer.index
         if i not in collapsed:
-            entry_id, exit_id = _build_expanded_layer(node, weight, edges, layer, i, hidden)
+            build = _build_expanded_conv_layer if layer.conv is not None else _build_expanded_layer
+            entry_id, exit_id = build(node, weight, edges, layer, i, hidden)
         else:
             gid = f"decoder_{i}"
+            mixer = layer.conv if layer.conv is not None else layer.attention
             member_source_ids = [
-                layer.input_norm.source_name, layer.attention.source_name,
+                layer.input_norm.source_name, mixer.source_name,
                 layer.post_attention_norm.source_name, layer.mlp.source_name,
             ]
             new_node = node(
                 f"{gid}_collapsed",
-                f"Decoder Layer {i}",
+                f"{_LAYER_LABEL[layer.kind]} {i}",
                 "decoder_layer",
                 "decoder_layer",
                 group_id=gid,
@@ -367,12 +403,10 @@ def build_model_graph_view(model_ir, default_dtype: Optional[str] = None) -> dic
     return {"nodes": nodes, "edges": edges}
 
 
-# pylint: disable-next=too-many-locals,too-many-arguments,too-many-statements
-def _build_expanded_layer(node_fn, weight_fn, edges, layer, index, hidden):
-    gid = f"decoder_{index}"
-    attn, mlp = layer.attention, layer.mlp
-    hidden_shape = [SEQ, hidden]
-
+def _node_makers(node_fn, weight_fn, gid, hidden):
+    """proj_node(tag, label, semantic_type, proj) and
+    norm_node(tag, label, type_, norm, shape, per_head=False): one layer's
+    projection and norm boxes, with their weights."""
     def proj_node(tag, label, semantic_type, proj):
         shape, params = _proj_shape_params(proj)
         in_size = proj.input_size if proj.input_size is not None else hidden
@@ -392,6 +426,16 @@ def _build_expanded_layer(node_fn, weight_fn, edges, layer, index, hidden):
             attrs=attrs, in_shape=shape, out_shape=shape,
             weight=weight_fn(f"{norm.source_name}.weight", [norm.feature_size], norm.feature_size),
         )["id"]
+
+    return proj_node, norm_node
+
+
+# pylint: disable-next=too-many-locals,too-many-arguments
+def _build_expanded_layer(node_fn, weight_fn, edges, layer, index, hidden):
+    gid = f"decoder_{index}"
+    attn, mlp = layer.attention, layer.mlp
+    hidden_shape = [SEQ, hidden]
+    proj_node, norm_node = _node_makers(node_fn, weight_fn, gid, hidden)
 
     input_norm = norm_node("input_norm", "Input RMSNorm", layer.input_norm.norm_type,
                            layer.input_norm, hidden_shape)
@@ -450,7 +494,15 @@ def _build_expanded_layer(node_fn, weight_fn, edges, layer, index, hidden):
         hidden_shape,
     )
     edges.append({"source": res1, "target": post_norm})
+    res2 = _build_expanded_mlp(
+        node_fn, proj_node, edges, mlp, gid, post_norm, hidden_shape, "attention residual"
+    )
+    return input_norm, res2
 
+
+# pylint: disable-next=too-many-arguments,too-many-locals
+def _build_expanded_mlp(node_fn, proj_node, edges, mlp, gid, post_norm, hidden_shape, residual_of):
+    """The feed-forward boxes after `post_norm` and their residual add; returns the add's id."""
     intermediate_shape = [SEQ, mlp.up_proj.output_size]
     if mlp.gated:
         gate = proj_node("gate", "Gate Projection", "mlp", mlp.gate_proj)
@@ -486,10 +538,57 @@ def _build_expanded_layer(node_fn, weight_fn, edges, layer, index, hidden):
     edges.append({"source": mlp_out_src, "target": down})
 
     res2 = node_fn(f"{gid}.mlp_residual", "Residual Add", "addition", "residual", gid, [],
-                   attrs={"adds": "attention residual + MLP output"},
+                   attrs={"adds": f"{residual_of} + MLP output"},
                    in_shape=hidden_shape, out_shape=hidden_shape)["id"]
     edges.append({"source": down, "target": res2})
+    return res2
 
+
+# pylint: disable-next=too-many-locals,too-many-arguments
+def _build_expanded_conv_layer(node_fn, weight_fn, edges, layer, index, hidden):
+    """A short-convolution layer (LFM2), box for box as the lowerer builds it."""
+    gid = f"decoder_{index}"
+    conv = layer.conv
+    hidden_shape, conv_shape = [SEQ, hidden], [SEQ, conv.channels]
+    proj_node, norm_node = _node_makers(node_fn, weight_fn, gid, hidden)
+
+    # pylint: disable-next=too-many-arguments
+    def box(tag, label, type_, attrs, inputs, in_shape, source_ids=None, weight=None):
+        new_id = node_fn(f"{gid}.{tag}", label, type_, "conv", gid, source_ids or [], attrs=attrs,
+                         in_shape=in_shape, out_shape=conv_shape, weight=weight)["id"]
+        edges.extend({"source": src, "target": new_id} for src in inputs)
+        return new_id
+
+    input_norm = norm_node("input_norm", "Operator RMSNorm", layer.input_norm.norm_type,
+                           layer.input_norm, hidden_shape)
+    in_proj = proj_node("in_proj", "Conv In Projection", "conv", conv.in_proj)
+    edges.append({"source": input_norm, "target": in_proj})
+    split = box("split", "Split into B, C, x", "split", {"outputs": "B, C, x"}, [in_proj],
+                [SEQ, conv.in_proj.output_size])
+    b_times_x = box("bx_mul", "B * x", "multiply", {"multiplies": "B * x"}, [split], conv_shape)
+    kernel_params = conv.channels * conv.kernel_size + (conv.channels if conv.bias else 0)
+    kernel = box(
+        "conv", "Causal Conv1d", "conv1d",
+        {"hf_module": f"{conv.source_name}.conv", "kernel_size": conv.kernel_size,
+         "channels": conv.channels, "depthwise": True, "causal": True},
+        [b_times_x], conv_shape, [f"{conv.source_name}.conv"],
+        weight_fn(conv.conv_weight_name or f"{conv.source_name}.conv.weight",
+                  [conv.channels, 1, conv.kernel_size], kernel_params),
+    )
+    c_times_conv = box("cy_mul", "C * conv", "multiply", {"multiplies": "C * conv(B * x)"},
+                       [split, kernel], conv_shape)
+    out_proj = proj_node("out_proj", "Conv Out Projection", "conv", conv.out_proj)
+    edges.append({"source": c_times_conv, "target": out_proj})
+    res1 = node_fn(f"{gid}.conv_residual", "Residual Add", "addition", "residual", gid, [],
+                   attrs={"adds": "layer input + conv output"},
+                   in_shape=hidden_shape, out_shape=hidden_shape)["id"]
+    edges.append({"source": out_proj, "target": res1})
+    post_norm = norm_node("ffn_norm", "FFN RMSNorm", layer.post_attention_norm.norm_type,
+                          layer.post_attention_norm, hidden_shape)
+    edges.append({"source": res1, "target": post_norm})
+    res2 = _build_expanded_mlp(
+        node_fn, proj_node, edges, layer.mlp, gid, post_norm, hidden_shape, "conv residual"
+    )
     return input_norm, res2
 
 
@@ -498,8 +597,8 @@ def _decoder_groups(group_ids) -> dict:
     return {g: int(g.split("_", 1)[1]) for g in group_ids if g.startswith("decoder_")}
 
 
-def _collapsed_groups(layer_of: dict) -> set:
-    collapsed = collapsed_layer_indices(layer_of.values())
+def _collapsed_groups(layer_of: dict, kinds: Optional[dict] = None) -> set:
+    collapsed = collapsed_layer_indices(layer_of.values(), kinds)
     return {g for g, i in layer_of.items() if i in collapsed}
 
 
@@ -522,7 +621,8 @@ def build_nntrainer_graph_view(
             groups.setdefault(raw_node["group_id"], []).append(raw_node)
 
     layer_of = _decoder_groups(groups)
-    collapse = _collapsed_groups(layer_of)
+    kinds = _layer_kinds_of(groups)
+    collapse = _collapsed_groups(layer_of, kinds)
 
     redirect: dict[str, str] = {}
     view_nodes = []
@@ -574,7 +674,8 @@ def build_nntrainer_graph_view(
         view_nodes.append(
             {
                 "id": collapsed_id,
-                "label": f"Decoder Layer {layer_of[gid]} (collapsed)",
+                "label": f"{_LAYER_LABEL[kinds.get(layer_of[gid], 'attention')]}"
+                f" {layer_of[gid]} (collapsed)",
                 "type": "decoder_layer",
                 "status": "supported",
                 "semanticType": "decoder_layer",
@@ -647,8 +748,11 @@ def build_node_mappings(nntrainer_graph, model_view: Optional[dict] = None) -> l
     the nntrainer pane's node ids, "decoder_<i>_collapsed" for collapsed
     layers), so the webview can match them directly. Pass `model_view` to
     drop any entry whose Model Graph box doesn't exist."""
-    layer_of = _decoder_groups({n.group_id for n in nntrainer_graph.get_nodes()})
-    collapsed = _collapsed_groups(layer_of)
+    groups: dict = {}
+    for node in nntrainer_graph.get_nodes():
+        groups.setdefault(node.group_id, []).append(node)
+    layer_of = _decoder_groups(groups)
+    collapsed = _collapsed_groups(layer_of, _layer_kinds_of(groups))
     known = {n["id"] for n in model_view["nodes"]} if model_view else set()
 
     targets_by_source: dict[str, list] = {}

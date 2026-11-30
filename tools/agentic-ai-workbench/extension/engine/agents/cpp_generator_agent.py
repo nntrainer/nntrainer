@@ -56,6 +56,19 @@ def run(state: dict) -> dict:
 
     graph = _graph_from_ir(graph_ir)
     is_causallm_component = graph.metadata.get("emission_mode") == "causallm_component"
+    if is_causallm_component and graph.metadata.get("hybrid"):
+        # One generated decoder-layer method cannot serve two kinds of layer
+        # (LFM2's convolution and attention layers); the CausalLM generator
+        # step (agents/causallm_codegen.py) writes this model's C++.
+        bus.log(
+            "The model mixes convolution and attention layers, so this step writes no C++ for"
+            " it; the CausalLM generator step does (from the code bank)",
+            "info",
+        )
+        bus.agent_status(
+            "cpp_generator", "skipped", "hybrid layers: C++ from the CausalLM generator"
+        )
+        return state
 
     generated_dir = os.path.join(state["out_dir"], "generated")
     os.makedirs(generated_dir, exist_ok=True)

@@ -491,7 +491,10 @@ def test_capture_marks_verified_only_what_reference_tests_reach():
     )  # only Llama uses it; no reference test
     assert status("hook:GptOssForCausalLM::createAttention") == "approved"
     assert status("layer:qwen_moe") == "verified" and status("layer:moe_slim") == "approved"
-    assert status("layer:tie_word_embeddings") == "verified"             # chosen through a variable
+    if bank.get("layer:tie_word_embeddings"):                 # a CausalLM layer (older checkouts)
+        assert status("layer:tie_word_embeddings") == "verified"         # chosen through a variable
+    else:                                                     # newer ones: nntrainer's own layer
+        assert "tie_word_embeddings" in bank.get_meta("nntrainer_core_layer_types")
     assert status("framework:causallm-base") == "verified"
     verification = bank.get("hook:Qwen3Transformer::createAttention")["verification"]
     assert (

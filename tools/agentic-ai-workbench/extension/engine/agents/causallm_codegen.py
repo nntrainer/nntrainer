@@ -34,7 +34,13 @@ import re
 from agents.cpp.claude_cli_backend import ClaudeCLI, ClaudeCLIError
 from knowledge import checklist as ck
 from knowledge import codegen as cg
-from knowledge.capture_causallm import capture, ensure_core_layer_types, find_nntrainer_root
+from knowledge.capture_causallm import (
+    CAPTURE_RULES,
+    CAPTURE_RULES_META,
+    capture,
+    ensure_core_layer_types,
+    find_nntrainer_root,
+)
 from knowledge.code_bank import CodeBank, CodeBankError
 from knowledge.codegen import CodegenError
 
@@ -215,6 +221,50 @@ def hf_sources(raw):
     return out
 
 
+def llm_for(plan: dict):
+    """(the Claude CLI or None, why generation cannot go on or ""). A model
+    copied whole from the bank needs Claude only for a converter the bank
+    lacks, and without Claude its C++ is still copied."""
+    whole = (plan.get("whole_model") or {}).get("state") in cg.WHOLE_MODEL_STATES
+    if whole and not cg.converter_needs_writing(plan):
+        return None, ""
+    try:
+        return make_llm(), ""
+    except cg.CodegenError as exc:
+        if not whole:
+            return None, str(exc)
+        bus.log(f"{exc} -- the model's C++ is copied, but its weight converter is not written"
+                " until the Claude CLI is available (Regenerate it then)", "warn")
+        return None, ""
+
+
+def capture_reason(bank: CodeBank, root) -> str:
+    """Why the bank is (re)captured from the checkout now: "first run" when it
+    is empty, "its rules for what counts as verified changed" when it was
+    captured under older rules (and the checkout is there), else ""."""
+    if bank.stats()["total"] == 0:
+        return "first run"
+    if root and bank.get_meta(CAPTURE_RULES_META) != CAPTURE_RULES:
+        return "its rules for what counts as verified changed"
+    return ""
+
+
+def fill_bank(bank: CodeBank) -> bool:
+    """Capture Applications/CausalLM into the bank when it is empty or was
+    captured under older rules; False when it is empty and there is no checkout."""
+    root = os.environ.get("NNTRAINER_ROOT") or find_nntrainer_root()
+    why = capture_reason(bank, root)
+    if why == "first run" and not root:
+        return False
+    if why:
+        bus.log(f"Filling the code bank from {root}/Applications/CausalLM ({why})")
+        summary = capture(root, bank)
+        bus.log(f"Code bank: {summary['stats']['total']} entries ({summary['stats']['by_status']})")
+    else:
+        ensure_core_layer_types(bank, root)            # banks captured before this list existed
+    return True
+
+
 # pylint: disable-next=too-many-return-statements
 def run(state: dict) -> dict:
     """Pipeline step: generate nntrainer CausalLM C++ for the model with the Claude CLI."""
@@ -235,21 +285,13 @@ def run(state: dict) -> dict:
         bus.error(AGENT, str(exc))
         bus.agent_status(AGENT, "error", "no code bank")
         return state
-    root = os.environ.get("NNTRAINER_ROOT") or find_nntrainer_root()
-    if bank.stats()["total"] == 0:
-        if not root:
-            bus.error(
-                AGENT,
-                "the code bank is empty and the nntrainer checkout was not found (set"
-                " NNTRAINER_ROOT)",
-            )
-            bus.agent_status(AGENT, "error", "empty code bank")
-            return state
-        bus.log(f"Filling the code bank from {root}/Applications/CausalLM (first run)")
-        summary = capture(root, bank)
-        bus.log(f"Code bank: {summary['stats']['total']} entries ({summary['stats']['by_status']})")
-    else:
-        ensure_core_layer_types(bank, root)            # banks captured before this list existed
+    if not fill_bank(bank):
+        bus.error(
+            AGENT,
+            "the code bank is empty and the nntrainer checkout was not found (set NNTRAINER_ROOT)",
+        )
+        bus.agent_status(AGENT, "error", "empty code bank")
+        return state
 
     facts, raw, gen = _facts(state)
     report = ck.run_checklist(facts, bank.learned_features())
@@ -261,14 +303,11 @@ def run(state: dict) -> dict:
         bus.agent_status(AGENT, "error", "no tensor list")
         return state
 
-    llm = None
-    if (plan.get("whole_model") or {}).get("state") != "reuse":
-        try:
-            llm = make_llm()
-        except cg.CodegenError as exc:
-            bus.error(AGENT, str(exc))
-            bus.agent_status(AGENT, "error", "Claude CLI not available")
-            return state
+    llm, missing = llm_for(plan)
+    if missing:
+        bus.error(AGENT, missing)
+        bus.agent_status(AGENT, "error", "Claude CLI not available")
+        return state
     try:
         review = cg.generate(
             facts,

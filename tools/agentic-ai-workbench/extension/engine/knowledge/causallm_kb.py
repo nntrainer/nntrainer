@@ -42,6 +42,7 @@ NODE_PROPS = frozenset({
     "name", "input_layers", "input_shape", "input_dtype", "weight_dtype",
     "packed", "shared_from", "trainable", "distribute", "activation",
     "flatten", "clip_grad_by_norm", "loss_scale_for_mixed", "compute_engine",
+    "engine",  # nntrainer/utils/base_properties.h; newer models pass causallm_engine()
 })
 
 # ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@
   "name": "ai-compiler-workbench",
   "displayName": "AI Compiler Workbench -- Agentic Graph Visualiser",
   "description": "Turns a Hugging Face causal language model into nntrainer C++ with the Claude Code CLI, verifies it against Hugging Face, and runs and profiles it in Docker.",
-  "version": "0.4.15",
+  "version": "0.4.17",
   "license": "Apache-2.0",
   "engines": {
     "vscode": "^1.85.0"

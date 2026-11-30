@@ -62,8 +62,52 @@ def _nodes_by_group(graph: Graph, group_id: str):
     return [n for n in graph.get_nodes() if n.group_id == group_id]
 
 
+def _validate_gated_mlp(nodes, layer_index: int) -> list[Diagnostic]:
+    if not any(n.template_id.endswith(".gate") for n in nodes):
+        return []
+    gate = [n for n in nodes if n.template_id.endswith(".gate")]
+    up_proj = [n for n in nodes if n.template_id.endswith(".up")]
+    mul = [n for n in nodes if n.node_type == "multiply"]
+    if gate and up_proj and mul:
+        return []
+    return [Diagnostic(
+        "error", layer_index,
+        f"decoder layer {layer_index}: gated MLP missing gate/up/multiply branch",
+    )]
+
+
+def _validate_conv_layer(graph: Graph, layer_index: int) -> list[Diagnostic]:
+    """A short-convolution layer (LFM2): in_proj -> split -> B*x -> causal_conv1d
+    -> C*conv -> out_proj, two residual adds and two norms."""
+    nodes = _nodes_by_group(graph, f"decoder_{layer_index}")
+    by_tag = {n.template_id.rsplit(".", 1)[-1]: n for n in nodes}
+    diags: list[Diagnostic] = []
+
+    def error(message):
+        diags.append(Diagnostic("error", layer_index, f"decoder layer {layer_index}: {message}"))
+
+    for tag, what in (("input_norm", "input norm"), ("in_proj", "conv input projection"),
+                      ("split", "split into B, C and x"), ("bx_mul", "B * x multiply"),
+                      ("conv", "causal_conv1d"), ("cy_mul", "C * conv multiply"),
+                      ("out_proj", "conv output projection"), ("ffn_norm", "feed-forward norm")):
+        if tag not in by_tag:
+            error(f"conv layer missing {what}")
+    if not diags:
+        chain = [("in_proj", "split"), ("split", "bx_mul"), ("bx_mul", "conv"),
+                 ("split", "cy_mul"), ("conv", "cy_mul"), ("cy_mul", "out_proj")]
+        for src, dst in chain:
+            if by_tag[src].id not in by_tag[dst].inputs:
+                error(f"conv layer: {src} must feed {dst}")
+    adds = [n for n in nodes if n.node_type == "addition"]
+    if len(adds) != 2:
+        error(f"has {len(adds)} residual add(s), expected 2")
+    return diags + _validate_gated_mlp(nodes, layer_index)
+
+
 # pylint: disable-next=too-many-locals
-def _validate_layer(graph: Graph, layer_index: int) -> list[Diagnostic]:
+def _validate_layer(graph: Graph, layer_index: int, kind: str = "attention") -> list[Diagnostic]:
+    if kind == "conv":
+        return _validate_conv_layer(graph, layer_index)
     group_id = f"decoder_{layer_index}"
     nodes = _nodes_by_group(graph, group_id)
     by_type = {}
@@ -127,17 +171,7 @@ def _validate_layer(graph: Graph, layer_index: int) -> list[Diagnostic]:
             )
         )
 
-    if any(n.template_id.endswith(".gate") for n in nodes):
-        gate = [n for n in nodes if n.template_id.endswith(".gate")]
-        up_proj = [n for n in nodes if n.template_id.endswith(".up")]
-        mul = [n for n in nodes if n.node_type == "multiply"]
-        if not (gate and up_proj and mul):
-            diags.append(Diagnostic(
-                "error", layer_index,
-                f"decoder layer {layer_index}: gated MLP missing gate/up/multiply branch",
-            ))
-
-    return diags
+    return diags + _validate_gated_mlp(nodes, layer_index)
 
 
 def _validate_acyclic(graph: Graph) -> list[Diagnostic]:
@@ -184,8 +218,9 @@ def validate(graph: Graph, model_ir: CausalLMIR) -> ValidationResult:
             max_workers=min(_MAX_WORKERS, len(model_ir.decoder_layers)),
             thread_name_prefix="nntrainer-validate-layer",
         ) as pool:
+            kinds = [layer.kind for layer in model_ir.decoder_layers]
             per_layer = pool.map(
-                lambda i: _validate_layer(graph, i), range(len(model_ir.decoder_layers))
+                lambda i: _validate_layer(graph, i, kinds[i]), range(len(model_ir.decoder_layers))
             )
             for layer_diags in per_layer:
                 diagnostics.extend(layer_diags)
