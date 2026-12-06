@@ -200,11 +200,6 @@ if arm_target == 'aarch64'
     arm_features += 'fp16'
   endif
   if get_option('enable-dotprod')
-    # QS4CX packs for the KleidiAI i8mm variants only (@todo nr4/kr8 pack)
-    if not get_option('enable-i8mm')
-      warning('enable-dotprod without enable-i8mm: QS4CX weights are not ' +
-              'supported yet (NYI error when they are packed or run)')
-    endif
     arm_features += 'dotprod'
   endif
   if get_option('enable-i8mm')
