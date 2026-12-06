@@ -1043,11 +1043,6 @@ Tensor &FloatTensor::dotQInteger(Tensor const &input, Tensor &output,
 Tensor &FloatTensor::dotQs4cx(Tensor const &input, Tensor &output, bool trans,
                               bool trans_in, float beta,
                               Tdatatype dtype) const {
-#if defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_MATMUL_INT8)
-  /// @todo dotprod-only: pack for nr=4/kr=8 and use variants 0 / 4
-  throw std::runtime_error(
-    "FloatTensor::dotQs4cx: QS4CX without i8mm is not yet implemented");
-#else
   unsigned int M = getDim().height();
   unsigned int K = getDim().width();
   unsigned int N = output.getDim().width();
@@ -1075,9 +1070,10 @@ Tensor &FloatTensor::dotQs4cx(Tensor const &input, Tensor &output, bool trans,
    * matmul_clamp_f32_qai8dxp1x8_qsi4cxp8x8_1x8x32_neon_dotprod
    * GEMM
    * matmul_clamp_f32_qai8dxp4x8_qsi4cxp8x8_8x8x32_neon_i8mm
+   * (the dotprod-only pair is used when the target ISA has no i8mm)
    * @todo update kernel index for SVE, SME
    */
-  size_t opt_kernel_idx = (M == 1) ? 2 : 8;
+  size_t opt_kernel_idx = get_opt_ukernel_idx_qai8dxp_qsi4cxp(M == 1);
 
   /**
    * @note A QS4CX weight that was only loaded is a complete operand, but the
@@ -1127,7 +1123,6 @@ Tensor &FloatTensor::dotQs4cx(Tensor const &input, Tensor &output, bool trans,
 #endif
 
   return output;
-#endif
 }
 
 void FloatTensor::copy(const Tensor &from) {

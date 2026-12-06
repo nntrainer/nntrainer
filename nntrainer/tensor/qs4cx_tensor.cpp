@@ -237,12 +237,11 @@ void QS4CX_Tensor::pack() {
   // Host reader of the plain nibbles + scales (the KAI rhs pack).
   refuseIfQs4cxPayloadDropped(getData(), "QS4CX_Tensor::pack");
 
-#if defined(__ARM_FEATURE_DOTPROD) && !defined(__ARM_FEATURE_MATMUL_INT8)
-  /// @todo dotprod-only: pack for nr=4/kr=8 (variants 0 / 4)
-  throw std::runtime_error(
-    "QS4CX_Tensor::pack: QS4CX without i8mm is not yet implemented");
-#else
-  size_t opt_kernel_idx = 8;
+  /**
+   * @note the packing layout of the GEMM ukernel is shared with its GEMV
+   * counterpart, so one packed weight serves both paths.
+   */
+  size_t opt_kernel_idx = nntrainer::get_opt_ukernel_idx_qai8dxp_qsi4cxp(false);
   /**
    * @note QS4CX tensor assumes that it is per-channel quantized along width()
    * axis which denotes output channel.
@@ -267,7 +266,6 @@ void QS4CX_Tensor::pack() {
   // Publish last: a thread that sees this flag through the unlocked check in
   // FloatTensor::dotQs4cx must also see the buffer filled above.
   packed_f32.store(true, std::memory_order_release);
-#endif
 }
 
 void *QS4CX_Tensor::getPackedData() const {
