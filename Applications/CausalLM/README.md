@@ -185,6 +185,38 @@ When INFO logging is enabled, a successful prefill emits one layer-0 DropKV
 summary through the platform logger, including the retained row count and
 allocated K/V bytes for that layer.
 
+### ManifoldKV
+
+ManifoldKV (arXiv:2602.08343) ranks prompt keys by Euclidean distance
+from their centroid, separately for each KV head. It keeps the farthest
+keys and their matching values in prompt order. Select only one compression
+method per run.
+
+```json
+"manifoldkv": { "enabled": true, "keep_ratio": 0.8, "centroid_window": 0 }
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `keep_ratio` | `0.8` | Fraction in (0, 1]. Round down and keep at least one row. |
+| `centroid_window` | `0` | Use one centroid for the prompt at zero. Positive sizes split it into consecutive windows, including a final partial window. |
+
+Prefill uses the full prompt cache. The scorer reads keys only. During
+compaction the old and new K/V buffers coexist, so peak memory can exceed
+decode residency. The manager reserves space for the kept rows plus the
+generation limit. Decode appends rows without rescoring and preserves
+absolute RoPE positions. A ratio of 1 still runs scoring and compaction.
+
+On a Galaxy S25+ with Qwen3-0.6B FP32, the earlier implementation
+(41a93749) took 5.1–6.8% longer than main at a keep ratio of 0.8.
+Those single runs predate the shared Android FP16 attention path.
+Measure prefill and decode separately on the target device.
+
+Each `run()` needs a fresh, untruncated prompt. Before reusing an instance,
+call `setSessionTokenPosition(0)` or `setPrecomputedKVCache("", 0)`.
+The next run prefills the new prompt in full. Nonzero continuation and
+file save, load and resume are rejected.
+
 ## How to run
 
 ### 1. Prepare Model Files
