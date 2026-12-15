@@ -1280,6 +1280,36 @@ void MHACoreLayer::ensure_rope_flat_lut() {
 }
 #endif
 
+void MHACoreLayer::beginRKVSequence(const std::string &config,
+                                    unsigned prompt) {
+  if (!use_external_cache || compactEnabled() || !prompt)
+    throw std::invalid_argument("R-KV needs fresh external cache planes");
+  RKVState policy;
+  policy.consumeProperty("rkv", config);
+  policy.consumeProperty("rkv_run", std::to_string(prompt));
+  compact_kv_ = std::move(policy);
+  cache_index = 0;
+}
+
+// Run only after attention has read the uncompressed rows. One-shot methods
+// publish replacement tensors via pending. R-KV compacts the external planes.
+void MHACoreLayer::afterCacheAttention(nntrainer::Tensor &query,
+                                       nntrainer::Tensor &key,
+                                       nntrainer::Tensor &value, unsigned step,
+                                       CompactKVCache *pending) {
+  if (auto *rkv = std::get_if<RKVState>(&compact_kv_)) {
+    rkv->afterAttention(query, key, value, num_heads_Q, num_heads_KV, head_dim,
+                        cache_index, step);
+  } else if (pending) {
+    if (auto *policy = std::get_if<ManifoldKVState>(&compact_kv_))
+      policy->afterAttention(*pending, num_heads_KV, head_dim, step);
+    else
+      std::get<DropKVState>(compact_kv_)
+        .afterAttention(*pending, query, num_heads_Q, num_heads_KV, head_dim,
+                        step, 1.0f / std::sqrt(static_cast<float>(head_dim)));
+  }
+}
+
 void MHACoreLayer::beginCompactSequence(CompactKVCache &cache,
                                         unsigned int prompt,
                                         unsigned int reserve) {
@@ -1385,12 +1415,7 @@ void MHACoreLayer::forwardCompactKV(nntrainer::RunLayerContext &context,
 #if ENABLE_FP16 && defined(__ANDROID__)
   o.copyData(half_output);
 #endif
-  if (auto *policy = std::get_if<ManifoldKVState>(&compact_kv_))
-    policy->afterAttention(state, num_heads_KV, head_dim, step);
-  else
-    std::get<DropKVState>(compact_kv_)
-      .afterAttention(state, q, num_heads_Q, num_heads_KV, head_dim, step,
-                      1.0f / std::sqrt(static_cast<float>(head_dim)));
+  afterCacheAttention(q, state.key, state.value, step, &state);
   *compact_cache_ = std::move(pending);
   cache_index += step;
 }
@@ -1424,6 +1449,19 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
                      training);
     return;
   }
+  if (usesRKV() &&
+      (training || !use_external_cache || !is_causal || use_sink ||
+       skip_prefill || local_window_size != UINT_MAX || kv_ring_cap ||
+       kv_int8 || is_kv_ohwi_enabled() || mha_device_attention_on() ||
+       attn_logit_softcapping != 0.0f ||
+       context.getInput(INOUT_INDEX::QUERY).batch() != 1 ||
+       context.getInput(INOUT_INDEX::QUERY).getDataType() !=
+         nntrainer::Tdatatype::FP32))
+    throw std::invalid_argument(
+      "R-KV requires batch-one causal CPU inference with an external cache "
+      "and FP32 queries, without sinks, sliding windows, rings, int8 or OHWI "
+      "KV, softcapping or skipped prefill");
+
   if (!use_external_cache) {
     // 3/4-input (internal KV cache) mode: full-sequence self-attention.
     //
@@ -1486,6 +1524,10 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
                              : (unsigned int)query.height();
   unsigned int from = cache_index;
   unsigned int to = cache_index + step_size;
+
+  if (auto *rkv = std::get_if<RKVState>(&compact_kv_))
+    rkv->checkStep(from, step_size, cache_key.height(),
+                   max_position_embeddings);
 
   auto get_step_dim = [step_size](const ml::train::TensorDim &dim) {
     auto step_dim = dim;
@@ -1567,6 +1609,8 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
                                          cache_value_dim, cache_value_step_dim);
       }
       output_step.copyData(O_step);
+      if (usesRKV())
+        afterCacheAttention(Q_step, cache_key, cache_value, step_size);
 #else
       if (use_sink) {
         one_batch_incremental_forwarding(
@@ -1579,6 +1623,8 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
           cache_key, cache_value, cache_key_dim, cache_key_step_dim,
           cache_value_dim, cache_value_step_dim);
       }
+      if (usesRKV())
+        afterCacheAttention(query_step, cache_key, cache_value, step_size);
 #endif
     } else {
       one_batch_incremental_forwarding(
@@ -1601,6 +1647,8 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
 void MHACoreLayer::incremental_forwarding(nntrainer::RunLayerContext &context,
                                           unsigned int _from, unsigned int _to,
                                           bool training) {
+  if (usesRKV() && (_to <= _from || !use_external_cache))
+    throw std::invalid_argument("R-KV requires external KV cache steps");
   if (compactEnabled()) {
     if (_to <= _from || !compact_cache_ || _from != compact_cache_->next ||
         _from != cache_index)
@@ -3321,7 +3369,8 @@ void MHACoreLayer::one_batch_incremental_forwarding(
   /// @todo replace step_size into input height
   unsigned int step_size = to - from;
   unsigned int cache_from =
-    compactEnabled() ? compact_cache_->live : cache_index;
+    compactEnabled() ? compact_cache_->live
+                     : cache_index - static_cast<unsigned>(removedRows());
   unsigned int cache_to = cache_from + step_size;
 
   // NNTR_KVHASH: hash this layer's SVM K/V cache so two runs of
@@ -6232,7 +6281,8 @@ void MHACoreLayer::setProperty(const std::vector<std::string> &values) {
         nntrainer::getKeyValue(value, key, parsed_value) == ML_ERROR_NONE &&
         (key.compare(0, 7, "dropkv_") == 0 ||
          key.compare(0, 11, "manifoldkv_") == 0))
-      throw std::invalid_argument("DropKV configuration is fixed at finalize");
+      throw std::invalid_argument(
+        "Compressed KV configuration is fixed at finalize");
     if (nntrainer::getKeyValue(value, key, parsed_value) == ML_ERROR_NONE &&
         key == "cache_index") {
       setCacheIndex(static_cast<unsigned int>(std::stoul(parsed_value)));

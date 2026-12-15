@@ -16,7 +16,7 @@ using nntrainer::Tdatatype;
 using nntrainer::Tensor;
 using TinyQwen3 = causallm_test::CausalLMTestAdapter<causallm::Qwen3CausalLM>;
 
-causallm::json feedbackModelConfig() {
+inline causallm::json feedbackModelConfig() {
   return {{"model_type", "qwen3"},
           {"architectures", {"Qwen3ForCausalLM"}},
           {"bos_token_id", 0},
@@ -77,7 +77,7 @@ public:
   }
 };
 
-void zeroWeights(FeedbackQwen &model) {
+inline void zeroWeights(FeedbackQwen &model) {
   model.forEachLayer(
     [](ml::train::Layer &layer, nntrainer::RunLayerContext &ctx, void *) {
       for (unsigned int i = 0; i < ctx.getNumWeights(); ++i) {
@@ -188,6 +188,9 @@ public:
     return manager.getValueCacheWriteView(0, 0, rows);
   }
   nntrainer::Tensor &external(unsigned i) { return context->getInput(i); }
+  void beginRKV(const std::string &settings, unsigned prompt) {
+    layer.beginRKVSequence(settings, prompt);
+  }
   void setProperties(const std::vector<std::string> &properties) {
     layer.setProperty(properties);
   }

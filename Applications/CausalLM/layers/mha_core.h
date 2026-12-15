@@ -43,6 +43,7 @@
 
 #include "dropkv.h"
 #include "manifoldkv.h"
+#include "rkv.h"
 #include <variant>
 
 #include <map>
@@ -571,13 +572,25 @@ public:
                                        unsigned int prompt,
                                        unsigned int reserve);
 
+  /** @brief Start an R-KV run on the external manager planes. */
+  WIN_EXPORT void beginRKVSequence(const std::string &config, unsigned prompt);
   inline static const std::string type = "mha_core";
 
 private:
-  std::variant<std::monostate, DropKVState, ManifoldKVState> compact_kv_;
+  std::variant<std::monostate, DropKVState, ManifoldKVState, RKVState>
+    compact_kv_;
   bool compactEnabled() const {
-    return !std::holds_alternative<std::monostate>(compact_kv_);
+    return std::holds_alternative<DropKVState>(compact_kv_) ||
+           std::holds_alternative<ManifoldKVState>(compact_kv_);
   }
+  size_t removedRows() const {
+    auto *rkv = std::get_if<RKVState>(&compact_kv_);
+    return rkv ? rkv->removed() : 0;
+  }
+  void afterCacheAttention(nntrainer::Tensor &query, nntrainer::Tensor &key,
+                           nntrainer::Tensor &value, unsigned step,
+                           CompactKVCache *pending = nullptr);
+  bool usesRKV() const { return std::holds_alternative<RKVState>(compact_kv_); }
   CompactKVCache *compact_cache_ = nullptr; ///< borrowed from the manager
   bool compact_cpu_engine_ = false;
   bool compact_settings_finalized_ = false;
@@ -662,7 +675,8 @@ private:
    * ring is off). Used ONLY for cache-storage row offsets: RoPE and the
    * causal/window masks keep the absolute position. */
   inline size_t cacheRow(size_t abs_pos) const {
-    return kv_ring_cap ? (abs_pos % (size_t)kv_ring_cap) : abs_pos;
+    return kv_ring_cap ? (abs_pos % (size_t)kv_ring_cap)
+                       : abs_pos - removedRows();
   }
   size_t cacheWriteRow() const {
     return compactEnabled() ? compact_cache_->live : cacheRow(cache_index);
