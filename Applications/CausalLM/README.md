@@ -127,11 +127,12 @@ std::string formatted = tmpl.apply(messages);
 
 ## KV cache compression (CPU)
 
-Optional methods that shrink the KV cache of a run. Each is off unless its
-object in `nntr_config.json` sets `"enabled": true`. They need a Qwen3
-`FP32-FP32` model on the CPU engine with batch 1, a fresh full prefill and a
-bounded `num_to_generate`; KV cache files, `skip_prefill`, `NNTR_KV_INT8` and
-the KV window ring are rejected.
+Select at most one method in `nntr_config.json`. DropKV and ManifoldKV use
+`"enabled": true`. For R-KV, omit the `rkv` object to disable it or supply
+exactly one of `ratio` and `budget` to enable it. All three require a Qwen3
+`FP32-FP32` model on the CPU engine with batch 1, fresh full prefill and a
+bounded `num_to_generate`. KV cache files, `skip_prefill`, chunked prefill,
+`NNTR_KV_INT8` and the KV window ring are rejected.
 
 ### DropKV
 
@@ -216,6 +217,48 @@ Each `run()` needs a fresh, untruncated prompt. Before reusing an instance,
 call `setSessionTokenPosition(0)` or `setPrecomputedKVCache("", 0)`.
 The next run prefills the new prompt in full. Nonzero continuation and
 file save, load and resume are rejected.
+
+### R-KV
+
+R-KV (Cai et al., NeurIPS 2025, arXiv:2505.24133) ranks rows per KV head
+using attention importance and key redundancy. It keeps the most recent
+`window` rows and the highest scoring earlier rows, moving matching K/V
+pairs to the front of the existing cache in chronological order.
+
+```json
+"rkv": { "ratio": 0.9 }
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ratio` | – | Fraction removed in [0, 1). Budget is `max(window + 1, floor(prompt * (1 - ratio)))`. Zero keeps every row. |
+| `budget` | – | Fixed number of rows per head, greater than `window`. |
+| `window` | `8` | Number of recent queries used to estimate importance. |
+| `buffer` | `128` | Check for compression at absolute decode positions divisible by this value. |
+| `kernel` | `7` | Odd max-pooling width for importance scores. |
+| `threshold` | `0.5` | Similarity threshold for redundancy. |
+| `retain` | `1` | Exempt the newest similar key in the reference setting. Higher values extend this rule to several keys, bounded by live rows. |
+| `lambda` | `0.1` | Weight in [0, 1] for `lambda * importance - (1 - lambda) * redundancy`. |
+| `decode_compress` | `true` | Set to `false` to check only after prefill. |
+
+Compression requires more live rows than the budget. It runs after full
+prefill and at eligible decode positions. For 1,020 prompt tokens and a
+buffer of 128, decode starts at position 1,020. The first check occurs at
+1,024 (the fifth decode step), then 1,152 and 1,280. Physical compaction
+preserves the absolute positions used by RoPE.
+
+The manager keeps the full external K/V allocation. On supported POSIX CPU
+builds, R-KV requests page release at the start of a fresh run and for
+discarded rows after each compaction. With `ratio=0`, only the initial
+release runs. Windows and CUDA builds skip page release. Reset the session
+to position zero before a new prompt on the same instance.
+
+During compression the FP32 key pack needs
+`round_up(rows, 8) * kv_heads * head_dim * 4` bytes per active layer.
+For 32,768 rows, eight heads and dimension 128 this is 128 MiB before
+scratch buffers. This estimate excludes the cache and query history.
+The redundancy search can take O(rows² × head_dim) work per KV head.
+Actual peak RSS and latency depend on the input and platform.
 
 ## How to run
 
