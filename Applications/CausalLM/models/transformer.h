@@ -40,6 +40,7 @@
 #include <future>    // async tokenizer load (round-13 init overlap)
 #include <layer.h>
 #include <map>
+#include <memory>
 #include <model.h>
 #include <mutex>
 #include <random>
@@ -58,6 +59,8 @@
 #include <tokenizers_cpp.h>
 
 namespace causallm {
+
+class MHACoreLayer;
 
 /*** ALIAS ****/
 using LayerHandle = ml::train::LayerHandle;
@@ -587,6 +590,15 @@ public:
   virtual void resetLogitsProcessor() {}
 
 protected:
+  /** Compression settings fixed before graph construction. Empty is baseline.
+   */
+  std::vector<std::string> compact_kv_properties_;
+  std::vector<std::weak_ptr<MHACoreLayer>> kv_attention_;
+
+  /** @brief Keep a graph-owned attention core accessible for sequence setup. */
+  LayerHandle createAttentionCore(int layer_id,
+                                  const std::vector<std::string> &properties);
+
   /**
    * @brief Setup the parameters for the Transformer model
    */
