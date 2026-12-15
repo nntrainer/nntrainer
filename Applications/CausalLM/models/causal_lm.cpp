@@ -420,7 +420,7 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
     throw std::invalid_argument("Enable only one KV compression method");
   if (!drop && !manifold && !rkv)
     return;
-  if (!drop)
+  if (rkv)
     throw std::invalid_argument("Requested KV compression method is not built");
 
   if (cfg.value("model_type", std::string()) != "qwen3" ||
@@ -430,10 +430,23 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
       std::getenv("NNTR_KV_INT8") || prefillDriveChunk() != 0 ||
       nntr_env_on("NNTR_KV_WINDOW_RING"))
     throw std::invalid_argument(
-      "DropKV requires Qwen3 FP32-FP32 CPU, batch one, fresh full "
+      std::string(drop ? "DropKV" : "ManifoldKV") +
+      " requires Qwen3 FP32-FP32 CPU, batch one, fresh full "
       "prefill, bounded generation, no skip_prefill/int8/ring/cache file");
 
   kv_attention_.resize(NUM_LAYERS);
+  if (manifold) {
+    const auto &settings = nntr_cfg.at("manifoldkv");
+    const auto ratio = settings.value("keep_ratio", json(0.8)).dump();
+    ManifoldKVConfig method{
+      kvRatio(ratio),
+      kvUnsigned(settings.value("centroid_window", json(0)).dump())};
+    method.validate();
+    compact_kv_properties_ = {
+      "manifoldkv_enabled=true", "manifoldkv_keep_ratio=" + ratio,
+      "manifoldkv_centroid_window=" + std::to_string(method.centroid_window)};
+    return;
+  }
   const auto &settings = nntr_cfg.at("dropkv");
   const auto keep_ratio = settings.value("keep_ratio", json(0.1)).dump();
   DropKVConfig method;

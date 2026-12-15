@@ -694,7 +694,9 @@ MHACoreLayer::MHACoreLayer() :
     props::AttnLogitSoftcapping(), props::IsCausal(), props::UseGemmAttention(),
     props::GpuDecodeAttn(), props::GpuDecodeRope(), props::GpuOhwiRope(),
     props::KvWindowRing(), props::DropKVEnabled(), props::DropKVRatio(),
-    props::DropKVWindow(), props::DropKVKernel(), props::DropKVPooling()),
+    props::DropKVWindow(), props::DropKVKernel(), props::DropKVPooling(),
+    props::ManifoldKVEnabled(), props::ManifoldKVRatio(),
+    props::ManifoldKVWindow()),
   sm(nntrainer::ActivationType::ACT_SOFTMAX),
   epsilon(1e-3),
   cache_index(0),
@@ -882,14 +884,26 @@ mha_report_image_mirror_refused(size_t num_heads_KV, size_t head_dim,
 
 void MHACoreLayer::finalize(nntrainer::InitLayerContext &context) {
 
-  compact_kv_.active = std::get<props::DropKVEnabled>(mha_core_props).get();
-  if (compact_kv_.enabled()) {
-    compact_kv_.config = {
+  const bool drop = std::get<props::DropKVEnabled>(mha_core_props).get();
+  const bool manifold =
+    std::get<props::ManifoldKVEnabled>(mha_core_props).get();
+  if (drop && manifold)
+    throw std::invalid_argument("Enable only one KV compression method");
+  if (manifold) {
+    auto &method = compact_kv_.emplace<ManifoldKVState>();
+    method.config = {
+      kvRatio(std::get<props::ManifoldKVRatio>(mha_core_props).get()),
+      kvUnsigned(std::get<props::ManifoldKVWindow>(mha_core_props).get())};
+    method.config.validate();
+  } else if (drop) {
+    auto &method = compact_kv_.emplace<DropKVState>();
+    method.active = true;
+    method.config = {
       kvRatio(std::get<props::DropKVRatio>(mha_core_props).get()),
       kvUnsigned(std::get<props::DropKVWindow>(mha_core_props).get()),
       kvUnsigned(std::get<props::DropKVKernel>(mha_core_props).get()),
       std::get<props::DropKVPooling>(mha_core_props).get()};
-    compact_kv_.config.validate();
+    method.config.validate();
   }
 
   // Same engine rule as causallm_engine(), which the model-level check uses:
@@ -900,7 +914,7 @@ void MHACoreLayer::finalize(nntrainer::InitLayerContext &context) {
 #else
   compact_cpu_engine_ = nntr_engine_env() != "cuda";
 #endif
-  if (compact_kv_.enabled() && !compact_cpu_engine_)
+  if (compactEnabled() && !compact_cpu_engine_)
     throw std::invalid_argument("Compressed KV requires the CPU engine");
 
   NNTR_THROW_IF(context.getNumInputs() < 3 || context.getNumInputs() > 5,
@@ -1045,7 +1059,7 @@ void MHACoreLayer::finalize(nntrainer::InitLayerContext &context) {
 
   /** Tensor for KV-Cache (only allocate internally when not using external
    * cache) */
-  if (!use_external_cache && !compact_kv_.enabled()) {
+  if (!use_external_cache && !compactEnabled()) {
     if (kv_int8) {
       ml::train::TensorDim cache_key_dim(
         {batch_size, 1, max_timestep, num_heads_KV * head_dim},
@@ -1272,10 +1286,9 @@ void MHACoreLayer::beginCompactSequence(CompactKVCache &cache,
   const auto limit =
     std::min(std::get<nntrainer::props::MaxTimestep>(mha_core_props).get(),
              max_position_embeddings);
-  if (!compact_kv_.enabled() || !prompt || !reserve || prompt >= limit ||
+  if (!compactEnabled() || !prompt || !reserve || prompt >= limit ||
       reserve > limit - prompt)
     throw std::invalid_argument("Invalid compact KV sequence or reserve");
-  compact_kv_.config.validate();
   cache.reset(prompt);
   cache.reserve = reserve;
   compact_cache_ = &cache;
@@ -1372,9 +1385,12 @@ void MHACoreLayer::forwardCompactKV(nntrainer::RunLayerContext &context,
 #if ENABLE_FP16 && defined(__ANDROID__)
   o.copyData(half_output);
 #endif
-  compact_kv_.afterAttention(state, q, num_heads_Q, num_heads_KV, head_dim,
-                             step,
-                             1.0f / std::sqrt(static_cast<float>(head_dim)));
+  if (auto *policy = std::get_if<ManifoldKVState>(&compact_kv_))
+    policy->afterAttention(state, num_heads_KV, head_dim, step);
+  else
+    std::get<DropKVState>(compact_kv_)
+      .afterAttention(state, q, num_heads_Q, num_heads_KV, head_dim, step,
+                      1.0f / std::sqrt(static_cast<float>(head_dim)));
   *compact_cache_ = std::move(pending);
   cache_index += step;
 }
@@ -1401,7 +1417,7 @@ void MHACoreLayer::forwardCompactKV(nntrainer::RunLayerContext &context,
  */
 void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
                               bool training) {
-  if (compact_kv_.enabled()) {
+  if (compactEnabled()) {
     forwardCompactKV(context,
                      incremental_step_size ? incremental_step_size
                                            : context.getInput(0).height(),
@@ -1585,7 +1601,7 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
 void MHACoreLayer::incremental_forwarding(nntrainer::RunLayerContext &context,
                                           unsigned int _from, unsigned int _to,
                                           bool training) {
-  if (compact_kv_.enabled()) {
+  if (compactEnabled()) {
     if (_to <= _from || !compact_cache_ || _from != compact_cache_->next ||
         _from != cache_index)
       throw std::invalid_argument("Compressed KV requires consecutive steps");
@@ -3297,7 +3313,7 @@ void MHACoreLayer::one_batch_incremental_forwarding(
     b_cache_value_step.copyData(value_step);
   }
 
-  if (compact_kv_.enabled()) {
+  if (compactEnabled()) {
     kvSaturateHalf(b_cache_key_step);
     kvSaturateHalf(b_cache_value_step);
   }
@@ -3305,7 +3321,7 @@ void MHACoreLayer::one_batch_incremental_forwarding(
   /// @todo replace step_size into input height
   unsigned int step_size = to - from;
   unsigned int cache_from =
-    compact_kv_.enabled() ? compact_cache_->live : cache_index;
+    compactEnabled() ? compact_cache_->live : cache_index;
   unsigned int cache_to = cache_from + step_size;
 
   // NNTR_KVHASH: hash this layer's SVM K/V cache so two runs of
@@ -6214,7 +6230,8 @@ void MHACoreLayer::setProperty(const std::vector<std::string> &values) {
     std::string parsed_value;
     if (compact_settings_finalized_ &&
         nntrainer::getKeyValue(value, key, parsed_value) == ML_ERROR_NONE &&
-        key.compare(0, 7, "dropkv_") == 0)
+        (key.compare(0, 7, "dropkv_") == 0 ||
+         key.compare(0, 11, "manifoldkv_") == 0))
       throw std::invalid_argument("DropKV configuration is fixed at finalize");
     if (nntrainer::getKeyValue(value, key, parsed_value) == ML_ERROR_NONE &&
         key == "cache_index") {

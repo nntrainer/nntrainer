@@ -42,6 +42,8 @@
 #include <util_simd.h>
 
 #include "dropkv.h"
+#include "manifoldkv.h"
+#include <variant>
 
 #include <map>
 #include <string>
@@ -52,6 +54,30 @@
 namespace causallm {
 
 namespace props {
+
+/** @brief Static ManifoldKV enabled configuration, validated at finalize. */
+class ManifoldKVEnabled : public nntrainer::Property<bool> {
+public:
+  ManifoldKVEnabled() { set(false); }
+  static constexpr const char *key = "manifoldkv_enabled";
+  using prop_tag = nntrainer::bool_prop_tag;
+};
+
+/** @brief Static ManifoldKV keep_ratio configuration, validated at finalize. */
+class ManifoldKVRatio : public nntrainer::Property<std::string> {
+public:
+  ManifoldKVRatio() { set("0.8"); }
+  static constexpr const char *key = "manifoldkv_keep_ratio";
+  using prop_tag = nntrainer::str_prop_tag;
+};
+
+/** @brief Static ManifoldKV window configuration, validated at finalize. */
+class ManifoldKVWindow : public nntrainer::Property<std::string> {
+public:
+  ManifoldKVWindow() { set("0"); }
+  static constexpr const char *key = "manifoldkv_centroid_window";
+  using prop_tag = nntrainer::str_prop_tag;
+};
 
 /** @brief Static DropKV enabled configuration, validated at finalize. */
 class DropKVEnabled : public nntrainer::Property<bool> {
@@ -548,7 +574,10 @@ public:
   inline static const std::string type = "mha_core";
 
 private:
-  DropKVState compact_kv_;
+  std::variant<std::monostate, DropKVState, ManifoldKVState> compact_kv_;
+  bool compactEnabled() const {
+    return !std::holds_alternative<std::monostate>(compact_kv_);
+  }
   CompactKVCache *compact_cache_ = nullptr; ///< borrowed from the manager
   bool compact_cpu_engine_ = false;
   bool compact_settings_finalized_ = false;
@@ -568,7 +597,8 @@ private:
     props::AttnLogitSoftcapping, props::IsCausal, props::UseGemmAttention,
     props::GpuDecodeAttn, props::GpuDecodeRope, props::GpuOhwiRope,
     props::KvWindowRing, props::DropKVEnabled, props::DropKVRatio,
-    props::DropKVWindow, props::DropKVKernel, props::DropKVPooling>
+    props::DropKVWindow, props::DropKVKernel, props::DropKVPooling,
+    props::ManifoldKVEnabled, props::ManifoldKVRatio, props::ManifoldKVWindow>
     mha_core_props; /**< mha_core layer properties */
 
   /** softmax activation operation */
@@ -635,7 +665,7 @@ private:
     return kv_ring_cap ? (abs_pos % (size_t)kv_ring_cap) : abs_pos;
   }
   size_t cacheWriteRow() const {
-    return compact_kv_.enabled() ? compact_cache_->live : cacheRow(cache_index);
+    return compactEnabled() ? compact_cache_->live : cacheRow(cache_index);
   }
   bool use_sink = false;
   float attn_logit_softcapping = 0.0f;

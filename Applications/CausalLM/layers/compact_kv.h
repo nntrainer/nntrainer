@@ -136,26 +136,43 @@ public:
   /** @brief Materialize one head once, outside the scoring inner loops. */
   void head(unsigned int h, unsigned int heads, unsigned int dim,
             std::vector<float> &k, std::vector<float> &v) const {
+    readHead(h, heads, dim, k, &v);
+  }
+
+  /** @brief Materialize keys only for centroid scoring. */
+  void keyHead(unsigned h, unsigned heads, unsigned dim,
+               std::vector<float> &k) const {
+    readHead(h, heads, dim, k, nullptr);
+  }
+
+private:
+  void readHead(unsigned h, unsigned heads, unsigned dim, std::vector<float> &k,
+                std::vector<float> *v) const {
     if (!heads || h >= heads || !dim ||
         static_cast<size_t>(heads) > std::numeric_limits<size_t>::max() / dim ||
         key.width() != static_cast<size_t>(heads) * dim || live > key.height())
       throw std::invalid_argument("Invalid compressed KV head geometry");
     k.resize(static_cast<size_t>(live) * dim);
-    v.resize(k.size());
+    if (v)
+      v->resize(k.size());
     const auto *kp = reinterpret_cast<const uint16_t *>(key.getData());
-    const auto *vp = reinterpret_cast<const uint16_t *>(value.getData());
+    const auto *vp =
+      v ? reinterpret_cast<const uint16_t *>(value.getData()) : nullptr;
     for (unsigned int t = 0; t < live; ++t)
       for (unsigned int j = 0; j < dim; ++j) {
         const size_t src = static_cast<size_t>(t) * key.width() +
                            static_cast<size_t>(h) * dim + j;
         const size_t dst = static_cast<size_t>(t) * dim + j;
         k[dst] = nntrainer::compute_fp16_to_fp32(kp[src]);
-        v[dst] = nntrainer::compute_fp16_to_fp32(vp[src]);
+        if (v)
+          (*v)[dst] = nntrainer::compute_fp16_to_fp32(vp[src]);
       }
     kvFinite(k);
-    kvFinite(v);
+    if (v)
+      kvFinite(*v);
   }
 
+public:
   /** @brief Gather identical K/V indices per head into a smaller allocation. */
   void compact(const std::vector<std::vector<unsigned int>> &ids,
                unsigned int dim, unsigned int capacity,

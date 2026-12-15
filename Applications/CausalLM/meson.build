@@ -641,6 +641,24 @@ if get_option('enable-test')
       timeout: 60,
       suite: 'unittests',
     )
+    unittest_causallm_manifoldkv = executable(
+      'unittest_causallm_manifoldkv',
+      [
+        meson.source_root() / 'test' / 'unittest' / 'models' / 'causallm_test_utils.cpp',
+        meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_manifoldkv.cpp',
+        meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_manifoldkv_feedback.cpp',
+      ],
+      dependencies: [nntrainer_dep, nntrainer_ccapi_dep, gtest_main_dep,
+                     causallm_layer_dependencies, causallm_dep],
+      include_directories: causallm_inc + [causallm_unittest_inc],
+      install: false,
+    )
+    test('unittest_causallm_manifoldkv', unittest_causallm_manifoldkv,
+      args: '--gtest_output=xml:@0@/unittest_causallm_manifoldkv.xml'.format(meson.build_root()),
+      env: {'NNTR_ENGINE': 'cpu'},
+      timeout: 60,
+      suite: 'unittests',
+    )
   endif
 
   # Dedicated gemma4_tiny differential test for the additive CUDA backend.
