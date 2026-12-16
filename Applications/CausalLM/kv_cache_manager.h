@@ -21,6 +21,7 @@
 
 #include <memory>
 
+#include "layers/compact_kv.h"
 #include <memory_pool.h>
 #include <tensor.h>
 #include <tensor_dim.h>
@@ -56,6 +57,15 @@ public:
   KVCacheManager &operator=(const KVCacheManager &) = delete;
   KVCacheManager(KVCacheManager &&) = default;
   KVCacheManager &operator=(KVCacheManager &&) = default;
+
+  /** @brief Configure lazy, per-layer compact storage without graph aliases.
+   * @details Must precede sequence binding. Storage is allocated by the first
+   * prefill and remains owned here when a layer replaces its compact tensors.
+   */
+  void initializeCompact(unsigned int max_seq_len,
+                         const std::vector<unsigned int> &kv_widths);
+  CompactKVCache &getCompactCache(unsigned int layer_idx);
+  bool isCompact() const { return compact_; }
 
   /**
    * @brief Allocate KV cache for all layers
@@ -322,6 +332,8 @@ public:
    * else max_seq_len). The write/read code modulo-indexes against this.
    */
   unsigned int getLayerCap(unsigned int layer_idx) const {
+    if (compact_)
+      return layer_caches_.at(layer_idx).compact->key.height();
     if (layer_idx < layer_caps_.size() && layer_caps_[layer_idx] > 0)
       return layer_caps_[layer_idx];
     return max_seq_len_;
@@ -389,7 +401,10 @@ private:
   struct LayerCache {
     nntrainer::Tensor key_cache;   /**< (batch, 1, getLayerCap(i), kv_width) */
     nntrainer::Tensor value_cache; /**< (batch, 1, getLayerCap(i), kv_width) */
+    std::unique_ptr<CompactKVCache> compact;
   };
+
+  bool compact_ = false;
 
   std::vector<LayerCache> layer_caches_; /**< per-layer KV caches */
 

@@ -94,8 +94,8 @@ Tensor Qwen3Transformer::createAttention(const int layer_id, int seq_len,
   static const bool _kv_int8_setup = std::getenv("NNTR_KV_INT8") != nullptr;
 
   // Attention core layer
-  LayerHandle mha(createLayer(
-    "mha_core",
+  LayerHandle mha(createAttentionCore(
+    layer_id,
     {
       withKey("name", "layer" + std::to_string(layer_id) + "_attention"),
       withKey("num_heads", n_heads),

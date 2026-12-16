@@ -125,6 +125,66 @@ std::vector<causallm::ChatMessage> messages = {
 std::string formatted = tmpl.apply(messages);
 ```
 
+## KV cache compression (CPU)
+
+Optional methods that shrink the KV cache of a run. Each is off unless its
+object in `nntr_config.json` sets `"enabled": true`. They need a Qwen3
+`FP32-FP32` model on the CPU engine with batch 1, a fresh full prefill and a
+bounded `num_to_generate`; KV cache files, `skip_prefill`, `NNTR_KV_INT8` and
+the KV window ring are rejected.
+
+### DropKV
+
+DropKV (arXiv:2610.22130) scores every prompt token by how much dropping it
+perturbs the attention output of the last `window` queries, max-pools the
+scores and keeps the top tokens of each KV head after the prefill. The kept
+rows move to a smaller cache owned by `KVCacheManager`, sized for the retained
+prompt rows plus the generation reserve. Decode uses the existing attention
+worker with physical cache rows separate from absolute RoPE positions; it does
+not compress again.
+
+The retained cache reduces KV storage during decode. Prefill still uses full
+FP32 Q/K/V/O and a full-prompt half-precision cache for the active layer. Gathering
+the retained rows temporarily holds both the old and new K/V buffers. The
+`keep_ratio` therefore does not specify an overall peak-memory reduction, and
+prefill peak memory must be measured separately from decode residency.
+
+```json
+"dropkv": { "enabled": true, "keep_ratio": 0.1, "window": 8, "kernel": 11,
+            "pooling": "max" }
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `keep_ratio` | `0.1` | Kept fraction of the prompt, in (0, 1]; never fewer than `window` rows |
+| `window` | `8` | Observation queries; the last `window` prompt tokens are always kept |
+| `kernel` | `11` | Odd 1D pooling size over token scores (at most 65535) |
+| `pooling` | `max` | `max` (paper) or `avg` (reference code) |
+
+Each `run()` requires a fresh sequence. Before another run on the same instance,
+call `setPrecomputedKVCache("", 0)` or `setSessionTokenPosition(0)` to discard the
+cached sequence; the next prompt receives a full prefill. Nonempty precomputed
+cache paths, file save/load/resume and continuation at a nonzero position are
+rejected before cache I/O or cursor changes.
+
+The entire prompt must fit the configured prefill plane (`init_seq_len`) and
+the logical sequence limit with the bounded generation reserve. A prompt that
+would be truncated is rejected. Chunked prefill, sliding-window attention,
+concurrent compression methods and the unsupported combinations listed above
+are also rejected. Quantized-weight models remain outside this support gate.
+
+The layer receives FP32 activations. Android FP16 builds narrow Q/K/V for
+attention and widen its output to FP32, as in the ordinary CPU path.
+K/V storage uses FP16 when that build is enabled,
+and half bits in UINT16 tensors otherwise. Finite FP32 values that overflow the
+half storage format are saturated to +/-65504 before attention reads the cache;
+non-finite source inputs are rejected. Values in the normal representable range
+retain the ordinary half conversion.
+
+When INFO logging is enabled, a successful prefill emits one layer-0 DropKV
+summary through the platform logger, including the retained row count and
+allocated K/V bytes for that layer.
+
 ## How to run
 
 ### 1. Prepare Model Files
