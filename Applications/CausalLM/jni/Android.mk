@@ -172,3 +172,35 @@ LOCAL_STATIC_LIBRARIES := googletest_main
 LOCAL_C_INCLUDES += $(CAUSALLM_COMMON_INCLUDES) \
     $(LOCAL_PATH)/$(GTEST_PATH)/include
 include $(BUILD_EXECUTABLE)
+
+# DropKV regression suite with the prebuilt engine's actual FP16/UINT16 ABI.
+# Keep IEEE finite checks and the scalar numerical oracle (no -ffast-math).
+include $(CLEAR_VARS)
+LOCAL_MODULE := unittest_causallm_dropkv
+LOCAL_CFLAGS += -O2 -Igoogletest/include -Igoogletest/
+LOCAL_LDLIBS := -llog -landroid
+LOCAL_SRC_FILES := \
+    $(UNITTEST_MODELS_DIR)/causallm_test_utils.cpp \
+    $(UNITTEST_MODELS_DIR)/unittest_causallm_dropkv.cpp \
+    $(UNITTEST_MODELS_DIR)/unittest_causallm_dropkv_feedback.cpp
+LOCAL_SHARED_LIBRARIES := causallm nntrainer ccapi-nntrainer
+LOCAL_STATIC_LIBRARIES := googletest_main
+LOCAL_C_INCLUDES += $(CAUSALLM_COMMON_INCLUDES) \
+    $(LOCAL_PATH)/$(GTEST_PATH)/include \
+    $(LOCAL_PATH)/$(UNITTEST_MODELS_DIR)
+include $(BUILD_EXECUTABLE)
+
+include $(CLEAR_VARS)
+LOCAL_MODULE := unittest_causallm_manifoldkv
+LOCAL_CFLAGS += -O2 -Igoogletest/include -Igoogletest/
+LOCAL_LDLIBS := -llog -landroid
+LOCAL_SRC_FILES := \
+    $(UNITTEST_MODELS_DIR)/causallm_test_utils.cpp \
+    $(UNITTEST_MODELS_DIR)/unittest_causallm_manifoldkv.cpp \
+    $(UNITTEST_MODELS_DIR)/unittest_causallm_manifoldkv_feedback.cpp
+LOCAL_SHARED_LIBRARIES := causallm nntrainer ccapi-nntrainer
+LOCAL_STATIC_LIBRARIES := googletest_main
+LOCAL_C_INCLUDES += $(CAUSALLM_COMMON_INCLUDES) \
+    $(LOCAL_PATH)/$(GTEST_PATH)/include \
+    $(LOCAL_PATH)/$(UNITTEST_MODELS_DIR)
+include $(BUILD_EXECUTABLE)

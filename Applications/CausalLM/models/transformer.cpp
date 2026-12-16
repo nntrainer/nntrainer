@@ -46,6 +46,7 @@
 #include <transformer.h>
 
 #include <embedding_layer.h>
+#include <layer_node.h>
 #include <mha_core.h>
 #include <neuralnet.h>
 #include <per_layer_slice_gpu.h>
@@ -888,6 +889,25 @@ Transformer::createKVCachePlaceholders(const int layer_id, int n_heads) {
   return {cache_k_input(Tensor()), cache_v_input(Tensor())};
 }
 
+LayerHandle
+Transformer::createAttentionCore(int layer_id,
+                                 const std::vector<std::string> &properties) {
+  if (kv_attention_.empty())
+    return LayerHandle(createLayer("mha_core", properties));
+
+  auto core =
+    nntrainer::Engine::Global().createLayerObject("mha_core", properties);
+  auto *attention = dynamic_cast<MHACoreLayer *>(core.get());
+  if (!attention)
+    throw std::invalid_argument("Compact KV requires MHACoreLayer");
+
+  // The node owns the core. Alias its lifetime without retaining the graph.
+  std::shared_ptr<ml::train::Layer> node =
+    nntrainer::createLayerNode(std::move(core), properties);
+  kv_attention_.at(layer_id) = std::shared_ptr<MHACoreLayer>(node, attention);
+  return LayerHandle(std::move(node));
+}
+
 /**
  * @brief Wire the attention core's KV cache: 3-input internal-int8 mode when
  * use_int8, else 5-input external-fp16 mode with per-layer placeholders. The
@@ -898,6 +918,10 @@ Transformer::createKVCachePlaceholders(const int layer_id, int n_heads) {
 Tensor Transformer::wireAttentionKVCache(const int layer_id, int n_heads,
                                          LayerHandle mha, Tensor q, Tensor k,
                                          Tensor v, bool use_int8) {
+  if (!compact_kv_properties_.empty()) {
+    mha->setProperty(compact_kv_properties_);
+    return mha({q, k, v});
+  }
   if (use_int8)
     return mha({q, k, v});
   // External KV cache placeholders (per-layer). Their actual storage is owned

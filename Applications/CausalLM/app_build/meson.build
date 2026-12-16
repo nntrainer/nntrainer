@@ -250,6 +250,8 @@ causallm_src = [
   causallm_root / 'layers' / 'per_layer_slice_gpu.cpp',
   causallm_root / 'layers' / 'rms_norm_gpu.cpp',
   causallm_root / 'layers' / 'mha_core.cpp',
+  causallm_root / 'layers' / 'dropkv.cpp',
+  causallm_root / 'layers' / 'manifoldkv.cpp',
   causallm_root / 'layers' / 'reshaped_rms_norm.cpp',
   causallm_root / 'layers' / 'custom_multiply.cpp',
   causallm_root / 'layers' / 'causal_conv1d_layer.cpp',
