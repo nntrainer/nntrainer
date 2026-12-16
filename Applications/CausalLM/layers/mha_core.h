@@ -41,6 +41,11 @@
 #include <limits.h>
 #include <util_simd.h>
 
+#include "dropkv.h"
+#include "manifoldkv.h"
+#include "rkv.h"
+#include <variant>
+
 #include <map>
 #include <string>
 #include <tuple>
@@ -50,6 +55,70 @@
 namespace causallm {
 
 namespace props {
+
+/** @brief Static ManifoldKV enabled configuration, validated at finalize. */
+class ManifoldKVEnabled : public nntrainer::Property<bool> {
+public:
+  ManifoldKVEnabled() { set(false); }
+  static constexpr const char *key = "manifoldkv_enabled";
+  using prop_tag = nntrainer::bool_prop_tag;
+};
+
+/** @brief Static ManifoldKV keep_ratio configuration, validated at finalize. */
+class ManifoldKVRatio : public nntrainer::Property<std::string> {
+public:
+  ManifoldKVRatio() { set("0.8"); }
+  static constexpr const char *key = "manifoldkv_keep_ratio";
+  using prop_tag = nntrainer::str_prop_tag;
+};
+
+/** @brief Static ManifoldKV window configuration, validated at finalize. */
+class ManifoldKVWindow : public nntrainer::Property<std::string> {
+public:
+  ManifoldKVWindow() { set("0"); }
+  static constexpr const char *key = "manifoldkv_centroid_window";
+  using prop_tag = nntrainer::str_prop_tag;
+};
+
+/** @brief Static DropKV enabled configuration, validated at finalize. */
+class DropKVEnabled : public nntrainer::Property<bool> {
+public:
+  DropKVEnabled() { set(false); }
+  static constexpr const char *key = "dropkv_enabled";
+  using prop_tag = nntrainer::bool_prop_tag;
+};
+
+/** @brief Static DropKV keep_ratio configuration, validated at finalize. */
+class DropKVRatio : public nntrainer::Property<std::string> {
+public:
+  DropKVRatio() { set("0.1"); }
+  static constexpr const char *key = "dropkv_keep_ratio";
+  using prop_tag = nntrainer::str_prop_tag;
+};
+
+/** @brief Static DropKV window configuration, validated at finalize. */
+class DropKVWindow : public nntrainer::Property<std::string> {
+public:
+  DropKVWindow() { set("8"); }
+  static constexpr const char *key = "dropkv_window";
+  using prop_tag = nntrainer::str_prop_tag;
+};
+
+/** @brief Static DropKV kernel configuration, validated at finalize. */
+class DropKVKernel : public nntrainer::Property<std::string> {
+public:
+  DropKVKernel() { set("11"); }
+  static constexpr const char *key = "dropkv_kernel";
+  using prop_tag = nntrainer::str_prop_tag;
+};
+
+/** @brief Static DropKV pooling configuration, validated at finalize. */
+class DropKVPooling : public nntrainer::Property<std::string> {
+public:
+  DropKVPooling() { set("max"); }
+  static constexpr const char *key = "dropkv_pooling";
+  using prop_tag = nntrainer::str_prop_tag;
+};
 
 /**
  * @brief NumHeads property, NumHeads is number of head in multi head attention
@@ -498,9 +567,36 @@ public:
    */
   WIN_EXPORT unsigned int getCacheIndex() const { return cache_index; }
 
+  /** @brief Begin a fresh sequence using manager-owned storage. */
+  WIN_EXPORT void beginCompactSequence(CompactKVCache &cache,
+                                       unsigned int prompt,
+                                       unsigned int reserve);
+
+  /** @brief Start an R-KV run on the external manager planes. */
+  WIN_EXPORT void beginRKVSequence(const std::string &config, unsigned prompt);
   inline static const std::string type = "mha_core";
 
 private:
+  std::variant<std::monostate, DropKVState, ManifoldKVState, RKVState>
+    compact_kv_;
+  bool compactEnabled() const {
+    return std::holds_alternative<DropKVState>(compact_kv_) ||
+           std::holds_alternative<ManifoldKVState>(compact_kv_);
+  }
+  size_t removedRows() const {
+    auto *rkv = std::get_if<RKVState>(&compact_kv_);
+    return rkv ? rkv->removed() : 0;
+  }
+  void afterCacheAttention(nntrainer::Tensor &query, nntrainer::Tensor &key,
+                           nntrainer::Tensor &value, unsigned step,
+                           CompactKVCache *pending = nullptr);
+  bool usesRKV() const { return std::holds_alternative<RKVState>(compact_kv_); }
+  CompactKVCache *compact_cache_ = nullptr; ///< borrowed from the manager
+  bool compact_cpu_engine_ = false;
+  bool compact_settings_finalized_ = false;
+  void forwardCompactKV(nntrainer::RunLayerContext &context, unsigned int step,
+                        bool training);
+
   std::tuple<
     nntrainer::props::NumHeads, props::NumHeads_KV,
     nntrainer::props::ProjectedKeyDim, nntrainer::props::ProjectedValueDim,
@@ -513,7 +609,9 @@ private:
     props::RopePartialRotaryFactor, props::RopeScalingMaxPositionEmbeddings,
     props::AttnLogitSoftcapping, props::IsCausal, props::UseGemmAttention,
     props::GpuDecodeAttn, props::GpuDecodeRope, props::GpuOhwiRope,
-    props::KvWindowRing>
+    props::KvWindowRing, props::DropKVEnabled, props::DropKVRatio,
+    props::DropKVWindow, props::DropKVKernel, props::DropKVPooling,
+    props::ManifoldKVEnabled, props::ManifoldKVRatio, props::ManifoldKVWindow>
     mha_core_props; /**< mha_core layer properties */
 
   /** softmax activation operation */
@@ -577,7 +675,11 @@ private:
    * ring is off). Used ONLY for cache-storage row offsets: RoPE and the
    * causal/window masks keep the absolute position. */
   inline size_t cacheRow(size_t abs_pos) const {
-    return kv_ring_cap ? (abs_pos % (size_t)kv_ring_cap) : abs_pos;
+    return kv_ring_cap ? (abs_pos % (size_t)kv_ring_cap)
+                       : abs_pos - removedRows();
+  }
+  size_t cacheWriteRow() const {
+    return compactEnabled() ? compact_cache_->live : cacheRow(cache_index);
   }
   bool use_sink = false;
   float attn_logit_softcapping = 0.0f;

@@ -693,7 +693,10 @@ MHACoreLayer::MHACoreLayer() :
     props::RopePartialRotaryFactor(), props::RopeScalingMaxPositionEmbeddings(),
     props::AttnLogitSoftcapping(), props::IsCausal(), props::UseGemmAttention(),
     props::GpuDecodeAttn(), props::GpuDecodeRope(), props::GpuOhwiRope(),
-    props::KvWindowRing()),
+    props::KvWindowRing(), props::DropKVEnabled(), props::DropKVRatio(),
+    props::DropKVWindow(), props::DropKVKernel(), props::DropKVPooling(),
+    props::ManifoldKVEnabled(), props::ManifoldKVRatio(),
+    props::ManifoldKVWindow()),
   sm(nntrainer::ActivationType::ACT_SOFTMAX),
   epsilon(1e-3),
   cache_index(0),
@@ -881,6 +884,39 @@ mha_report_image_mirror_refused(size_t num_heads_KV, size_t head_dim,
 
 void MHACoreLayer::finalize(nntrainer::InitLayerContext &context) {
 
+  const bool drop = std::get<props::DropKVEnabled>(mha_core_props).get();
+  const bool manifold =
+    std::get<props::ManifoldKVEnabled>(mha_core_props).get();
+  if (drop && manifold)
+    throw std::invalid_argument("Enable only one KV compression method");
+  if (manifold) {
+    auto &method = compact_kv_.emplace<ManifoldKVState>();
+    method.config = {
+      kvRatio(std::get<props::ManifoldKVRatio>(mha_core_props).get()),
+      kvUnsigned(std::get<props::ManifoldKVWindow>(mha_core_props).get())};
+    method.config.validate();
+  } else if (drop) {
+    auto &method = compact_kv_.emplace<DropKVState>();
+    method.active = true;
+    method.config = {
+      kvRatio(std::get<props::DropKVRatio>(mha_core_props).get()),
+      kvUnsigned(std::get<props::DropKVWindow>(mha_core_props).get()),
+      kvUnsigned(std::get<props::DropKVKernel>(mha_core_props).get()),
+      std::get<props::DropKVPooling>(mha_core_props).get()};
+    method.config.validate();
+  }
+
+  // Same engine rule as causallm_engine(), which the model-level check uses:
+  // with OpenCL an unset NNTR_ENGINE means gpu, without it only cuda leaves
+  // the CPU.
+#if defined(ENABLE_OPENCL)
+  compact_cpu_engine_ = nntr_engine_env() == "cpu";
+#else
+  compact_cpu_engine_ = nntr_engine_env() != "cuda";
+#endif
+  if (compactEnabled() && !compact_cpu_engine_)
+    throw std::invalid_argument("Compressed KV requires the CPU engine");
+
   NNTR_THROW_IF(context.getNumInputs() < 3 || context.getNumInputs() > 5,
                 std::invalid_argument)
     << "Multi head Attention layer needs 3, 4, or 5 inputs. "
@@ -1023,7 +1059,7 @@ void MHACoreLayer::finalize(nntrainer::InitLayerContext &context) {
 
   /** Tensor for KV-Cache (only allocate internally when not using external
    * cache) */
-  if (!use_external_cache) {
+  if (!use_external_cache && !compactEnabled()) {
     if (kv_int8) {
       ml::train::TensorDim cache_key_dim(
         {batch_size, 1, max_timestep, num_heads_KV * head_dim},
@@ -1204,6 +1240,7 @@ void MHACoreLayer::finalize(nntrainer::InitLayerContext &context) {
   }
 #endif // ENABLE_OPENCL (OHWI mirror prebuild)
 #endif
+  compact_settings_finalized_ = true;
 }
 
 /************************************************************** */
@@ -1243,6 +1280,146 @@ void MHACoreLayer::ensure_rope_flat_lut() {
 }
 #endif
 
+void MHACoreLayer::beginRKVSequence(const std::string &config,
+                                    unsigned prompt) {
+  if (!use_external_cache || compactEnabled() || !prompt)
+    throw std::invalid_argument("R-KV needs fresh external cache planes");
+  RKVState policy;
+  policy.consumeProperty("rkv", config);
+  policy.consumeProperty("rkv_run", std::to_string(prompt));
+  compact_kv_ = std::move(policy);
+  cache_index = 0;
+}
+
+// Run only after attention has read the uncompressed rows. One-shot methods
+// publish replacement tensors via pending. R-KV compacts the external planes.
+void MHACoreLayer::afterCacheAttention(nntrainer::Tensor &query,
+                                       nntrainer::Tensor &key,
+                                       nntrainer::Tensor &value, unsigned step,
+                                       CompactKVCache *pending) {
+  if (auto *rkv = std::get_if<RKVState>(&compact_kv_)) {
+    rkv->afterAttention(query, key, value, num_heads_Q, num_heads_KV, head_dim,
+                        cache_index, step);
+  } else if (pending) {
+    if (auto *policy = std::get_if<ManifoldKVState>(&compact_kv_))
+      policy->afterAttention(*pending, num_heads_KV, head_dim, step);
+    else
+      std::get<DropKVState>(compact_kv_)
+        .afterAttention(*pending, query, num_heads_Q, num_heads_KV, head_dim,
+                        step, 1.0f / std::sqrt(static_cast<float>(head_dim)));
+  }
+}
+
+void MHACoreLayer::beginCompactSequence(CompactKVCache &cache,
+                                        unsigned int prompt,
+                                        unsigned int reserve) {
+  const auto limit =
+    std::min(std::get<nntrainer::props::MaxTimestep>(mha_core_props).get(),
+             max_position_embeddings);
+  if (!compactEnabled() || !prompt || !reserve || prompt >= limit ||
+      reserve > limit - prompt)
+    throw std::invalid_argument("Invalid compact KV sequence or reserve");
+  cache.reset(prompt);
+  cache.reserve = reserve;
+  compact_cache_ = &cache;
+  cache_index = 0;
+}
+
+void MHACoreLayer::forwardCompactKV(nntrainer::RunLayerContext &context,
+                                    unsigned int step, bool training) {
+  if (!compact_cache_)
+    throw std::invalid_argument(
+      "Begin a compact KV sequence before forwarding");
+  auto pending = *compact_cache_;
+  auto &state = pending;
+  const auto max_step =
+    std::get<nntrainer::props::MaxTimestep>(mha_core_props).get();
+  const auto max_new = state.reserve;
+  if (training || kv_int8 || use_sink || !is_causal ||
+      local_window_size != UINT_MAX || kv_ring_cap || skip_prefill ||
+      std::get<props::AttnLogitSoftcapping>(mha_core_props).get() != 0 ||
+      !compact_cpu_engine_)
+    throw std::invalid_argument(
+      "Compressed KV requires CPU full causal attention");
+  state.checkStep(cache_index, step,
+                  std::min(max_step, max_position_embeddings));
+  auto &query = context.getInput(0);
+  auto &key = context.getInput(1);
+  auto &value = context.getInput(2);
+  auto &output = context.getOutput(0);
+  for (const auto *t : {&query, &key, &value, &output})
+    if (t->batch() != 1 || t->channel() != 1 || t->height() < step ||
+        t->getFormat() != ml::train::TensorDim::Format::NCHW ||
+        t->getDataType() != ml::train::TensorDim::DataType::FP32)
+      throw std::invalid_argument(
+        "Compressed KV requires batch-one FP32 NCHW Q/K/V/O");
+  if (!num_heads_KV || !num_heads_Q || num_heads_Q % num_heads_KV ||
+      !head_dim ||
+      static_cast<size_t>(num_heads_Q) >
+        std::numeric_limits<size_t>::max() / head_dim ||
+      static_cast<size_t>(num_heads_KV) >
+        std::numeric_limits<size_t>::max() / head_dim ||
+      query.width() != static_cast<size_t>(num_heads_Q) * head_dim ||
+      output.width() != query.width() ||
+      key.width() != static_cast<size_t>(num_heads_KV) * head_dim ||
+      value.width() != key.width())
+    throw std::invalid_argument("Compressed KV has invalid attention geometry");
+  if (!cache_index) {
+    if (!max_new || max_new > max_step - step)
+      throw std::invalid_argument(
+        "Compressed KV requires a bounded generation reserve");
+    state.allocate(step, key.width());
+  } else if (state.live >= state.key.height()) {
+    throw std::out_of_range("Compressed KV physical cache is full");
+  }
+  auto view = [step](nntrainer::Tensor &t) {
+    auto dim = t.getDim();
+    dim.height(step);
+    return t.getSharedDataTensor(dim, 0, true);
+  };
+  auto q = view(query), k = view(key), v = view(value), o = view(output);
+  for (const auto *tensor : {&q, &k, &v}) {
+    const auto *data = tensor->getData<float>();
+    for (size_t i = 0; i < tensor->size(); ++i)
+      if (!std::isfinite(data[i]))
+        throw std::invalid_argument("Non-finite compressed KV input");
+  }
+  // Keep the ordinary attention dispatch. Storage rows are compact, while
+  // cache_index remains the absolute position consumed by RoPE.
+  auto kd = state.key.getDim(), vd = state.value.getDim();
+  auto ks = kd, vs = vd;
+  ks.height(step);
+  vs.height(step);
+#if ENABLE_FP16 && defined(__ANDROID__)
+  // Match the external-cache path's FP16 operands and accumulation on Android.
+  // Narrow finite inputs before RoPE, saturating overflow before
+  // multiplication.
+  auto halfPlane = [](const nntrainer::Tensor &source) {
+    auto dim = source.getDim();
+    dim.setDataType(ml::train::TensorDim::DataType::FP16);
+    return nntrainer::Tensor(dim, true);
+  };
+  for (auto *input : {&q, &k, &v}) {
+    auto half = halfPlane(*input);
+    half.copyData(*input);
+    kvSaturateHalf(half);
+    *input = std::move(half);
+  }
+  auto half_output = halfPlane(o);
+#else
+  auto &half_output = o;
+#endif
+  one_batch_incremental_forwarding(0, cache_index, cache_index,
+                                   cache_index + step, q, k, v, half_output,
+                                   state.key, state.value, kd, ks, vd, vs);
+#if ENABLE_FP16 && defined(__ANDROID__)
+  o.copyData(half_output);
+#endif
+  afterCacheAttention(q, state.key, state.value, step, &state);
+  *compact_cache_ = std::move(pending);
+  cache_index += step;
+}
+
 /**
  * @note In external KV cache mode (use_external_cache == true), this
  *       implements the inference forward pass using cache tensors supplied
@@ -1265,6 +1442,26 @@ void MHACoreLayer::ensure_rope_flat_lut() {
  */
 void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
                               bool training) {
+  if (compactEnabled()) {
+    forwardCompactKV(context,
+                     incremental_step_size ? incremental_step_size
+                                           : context.getInput(0).height(),
+                     training);
+    return;
+  }
+  if (usesRKV() &&
+      (training || !use_external_cache || !is_causal || use_sink ||
+       skip_prefill || local_window_size != UINT_MAX || kv_ring_cap ||
+       kv_int8 || is_kv_ohwi_enabled() || mha_device_attention_on() ||
+       attn_logit_softcapping != 0.0f ||
+       context.getInput(INOUT_INDEX::QUERY).batch() != 1 ||
+       context.getInput(INOUT_INDEX::QUERY).getDataType() !=
+         nntrainer::Tdatatype::FP32))
+    throw std::invalid_argument(
+      "R-KV requires batch-one causal CPU inference with an external cache "
+      "and FP32 queries, without sinks, sliding windows, rings, int8 or OHWI "
+      "KV, softcapping or skipped prefill");
+
   if (!use_external_cache) {
     // 3/4-input (internal KV cache) mode: full-sequence self-attention.
     //
@@ -1327,6 +1524,10 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
                              : (unsigned int)query.height();
   unsigned int from = cache_index;
   unsigned int to = cache_index + step_size;
+
+  if (auto *rkv = std::get_if<RKVState>(&compact_kv_))
+    rkv->checkStep(from, step_size, cache_key.height(),
+                   max_position_embeddings);
 
   auto get_step_dim = [step_size](const ml::train::TensorDim &dim) {
     auto step_dim = dim;
@@ -1408,6 +1609,8 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
                                          cache_value_dim, cache_value_step_dim);
       }
       output_step.copyData(O_step);
+      if (usesRKV())
+        afterCacheAttention(Q_step, cache_key, cache_value, step_size);
 #else
       if (use_sink) {
         one_batch_incremental_forwarding(
@@ -1420,6 +1623,8 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
           cache_key, cache_value, cache_key_dim, cache_key_step_dim,
           cache_value_dim, cache_value_step_dim);
       }
+      if (usesRKV())
+        afterCacheAttention(query_step, cache_key, cache_value, step_size);
 #endif
     } else {
       one_batch_incremental_forwarding(
@@ -1442,6 +1647,15 @@ void MHACoreLayer::forwarding(nntrainer::RunLayerContext &context,
 void MHACoreLayer::incremental_forwarding(nntrainer::RunLayerContext &context,
                                           unsigned int _from, unsigned int _to,
                                           bool training) {
+  if (usesRKV() && (_to <= _from || !use_external_cache))
+    throw std::invalid_argument("R-KV requires external KV cache steps");
+  if (compactEnabled()) {
+    if (_to <= _from || !compact_cache_ || _from != compact_cache_->next ||
+        _from != cache_index)
+      throw std::invalid_argument("Compressed KV requires consecutive steps");
+    forwardCompactKV(context, _to - _from, training);
+    return;
+  }
   // External KV cache path: from/to are interpreted as the absolute write
   // position; route through forwarding() which reads cache_key/cache_value
   // from input slots 3/4. forwarding() advances cache_index internally.
@@ -1952,9 +2166,8 @@ void MHACoreLayer::one_batch_incremental_forwarding(
   // a multi-row step that was not phased -- throw rather than silently corrupt
   // the neighbouring pool region (SVM writes do not bounds-check). Covers
   // every cache-row write below (same cache_index).
-  if (kv_ring_cap &&
-      cacheRow(cache_index) + (size_t)cache_key_step_dim.height() >
-        (size_t)kv_ring_cap) {
+  if (kv_ring_cap && cacheWriteRow() + (size_t)cache_key_step_dim.height() >
+                       (size_t)kv_ring_cap) {
     throw std::runtime_error(
       "mha_core kv-window-ring: step write straddles the ring seam (absolute "
       "position " +
@@ -1967,16 +2180,16 @@ void MHACoreLayer::one_batch_incremental_forwarding(
   }
 
   // Load Input Tensors of this batch : b_ denotes a Tensor for this batch
-  nntrainer::Tensor b_cache_key_step = cache_key.getSharedDataTensor(
-    cache_key_step_dim,
-    batch * cache_key_dim.getFeatureLen() +
-      cacheRow(cache_index) * cache_key_dim.width(),
-    true);
-  nntrainer::Tensor b_cache_value_step = cache_value.getSharedDataTensor(
-    cache_value_step_dim,
-    batch * cache_value_dim.getFeatureLen() +
-      cacheRow(cache_index) * cache_value_dim.width(),
-    true);
+  nntrainer::Tensor b_cache_key_step =
+    cache_key.getSharedDataTensor(cache_key_step_dim,
+                                  batch * cache_key_dim.getFeatureLen() +
+                                    cacheWriteRow() * cache_key_dim.width(),
+                                  true);
+  nntrainer::Tensor b_cache_value_step =
+    cache_value.getSharedDataTensor(cache_value_step_dim,
+                                    batch * cache_value_dim.getFeatureLen() +
+                                      cacheWriteRow() * cache_value_dim.width(),
+                                    true);
 
   // [rq-scalar-off] The SAME address, expressed as (stable base, scalar row
   // offset) instead of an offset-baked pointer.
@@ -1998,12 +2211,10 @@ void MHACoreLayer::one_batch_incremental_forwarding(
     const char *e = std::getenv("NNTR_KV_SCALAR_OFF");
     return !(e && e[0] == '0');
   }();
-  const size_t _kc_step_off =
-    (size_t)batch * cache_key_dim.getFeatureLen() +
-    (size_t)cacheRow(cache_index) * cache_key_dim.width();
-  const size_t _vc_step_off =
-    (size_t)batch * cache_value_dim.getFeatureLen() +
-    (size_t)cacheRow(cache_index) * cache_value_dim.width();
+  const size_t _kc_step_off = (size_t)batch * cache_key_dim.getFeatureLen() +
+                              (size_t)cacheWriteRow() * cache_key_dim.width();
+  const size_t _vc_step_off = (size_t)batch * cache_value_dim.getFeatureLen() +
+                              (size_t)cacheWriteRow() * cache_value_dim.width();
 
   // Static GPU_CLMEM residency: the wq/wk/wv FC outputs and the attention
   // output may live in planner cl_mem sub-buffers (class GPU_CLMEM). The GPU
@@ -2176,7 +2387,7 @@ void MHACoreLayer::one_batch_incremental_forwarding(
     const size_t scale_batch_offset = batch * scale_feature_len;
     // [kv-window-ring] scale row ring-indexed in lockstep with the int8 cache.
     const size_t scale_step_offset =
-      scale_batch_offset + cacheRow(cache_index) * scale_step_width;
+      scale_batch_offset + cacheWriteRow() * scale_step_width;
 
     const uint16_t *key_src =
       reinterpret_cast<const uint16_t *>(key_step.getData<_FP16>());
@@ -3150,9 +3361,16 @@ void MHACoreLayer::one_batch_incremental_forwarding(
     b_cache_value_step.copyData(value_step);
   }
 
+  if (compactEnabled()) {
+    kvSaturateHalf(b_cache_key_step);
+    kvSaturateHalf(b_cache_value_step);
+  }
+
   /// @todo replace step_size into input height
   unsigned int step_size = to - from;
-  unsigned int cache_from = cache_index;
+  unsigned int cache_from =
+    compactEnabled() ? compact_cache_->live
+                     : cache_index - static_cast<unsigned>(removedRows());
   unsigned int cache_to = cache_from + step_size;
 
   // NNTR_KVHASH: hash this layer's SVM K/V cache so two runs of
@@ -6059,6 +6277,12 @@ void MHACoreLayer::setProperty(const std::vector<std::string> &values) {
   for (const auto &value : values) {
     std::string key;
     std::string parsed_value;
+    if (compact_settings_finalized_ &&
+        nntrainer::getKeyValue(value, key, parsed_value) == ML_ERROR_NONE &&
+        (key.compare(0, 7, "dropkv_") == 0 ||
+         key.compare(0, 11, "manifoldkv_") == 0))
+      throw std::invalid_argument(
+        "Compressed KV configuration is fixed at finalize");
     if (nntrainer::getKeyValue(value, key, parsed_value) == ML_ERROR_NONE &&
         key == "cache_index") {
       setCacheIndex(static_cast<unsigned int>(std::stoul(parsed_value)));

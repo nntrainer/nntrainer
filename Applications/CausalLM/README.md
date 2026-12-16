@@ -125,6 +125,141 @@ std::vector<causallm::ChatMessage> messages = {
 std::string formatted = tmpl.apply(messages);
 ```
 
+## KV cache compression (CPU)
+
+Select at most one method in `nntr_config.json`. DropKV and ManifoldKV use
+`"enabled": true`. For R-KV, omit the `rkv` object to disable it or supply
+exactly one of `ratio` and `budget` to enable it. All three require a Qwen3
+`FP32-FP32` model on the CPU engine with batch 1, fresh full prefill and a
+bounded `num_to_generate`. KV cache files, `skip_prefill`, chunked prefill,
+`NNTR_KV_INT8` and the KV window ring are rejected.
+
+### DropKV
+
+DropKV (arXiv:2610.22130) scores every prompt token by how much dropping it
+perturbs the attention output of the last `window` queries, max-pools the
+scores and keeps the top tokens of each KV head after the prefill. The kept
+rows move to a smaller cache owned by `KVCacheManager`, sized for the retained
+prompt rows plus the generation reserve. Decode uses the existing attention
+worker with physical cache rows separate from absolute RoPE positions; it does
+not compress again.
+
+The retained cache reduces KV storage during decode. Prefill still uses full
+FP32 Q/K/V/O and a full-prompt half-precision cache for the active layer. Gathering
+the retained rows temporarily holds both the old and new K/V buffers. The
+`keep_ratio` therefore does not specify an overall peak-memory reduction, and
+prefill peak memory must be measured separately from decode residency.
+
+```json
+"dropkv": { "enabled": true, "keep_ratio": 0.1, "window": 8, "kernel": 11,
+            "pooling": "max" }
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `keep_ratio` | `0.1` | Kept fraction of the prompt, in (0, 1]; never fewer than `window` rows |
+| `window` | `8` | Observation queries; the last `window` prompt tokens are always kept |
+| `kernel` | `11` | Odd 1D pooling size over token scores (at most 65535) |
+| `pooling` | `max` | `max` (paper) or `avg` (reference code) |
+
+Each `run()` requires a fresh sequence. Before another run on the same instance,
+call `setPrecomputedKVCache("", 0)` or `setSessionTokenPosition(0)` to discard the
+cached sequence; the next prompt receives a full prefill. Nonempty precomputed
+cache paths, file save/load/resume and continuation at a nonzero position are
+rejected before cache I/O or cursor changes.
+
+The entire prompt must fit the configured prefill plane (`init_seq_len`) and
+the logical sequence limit with the bounded generation reserve. A prompt that
+would be truncated is rejected. Chunked prefill, sliding-window attention,
+concurrent compression methods and the unsupported combinations listed above
+are also rejected. Quantized-weight models remain outside this support gate.
+
+The layer receives FP32 activations. Android FP16 builds narrow Q/K/V for
+attention and widen its output to FP32, as in the ordinary CPU path.
+K/V storage uses FP16 when that build is enabled,
+and half bits in UINT16 tensors otherwise. Finite FP32 values that overflow the
+half storage format are saturated to +/-65504 before attention reads the cache;
+non-finite source inputs are rejected. Values in the normal representable range
+retain the ordinary half conversion.
+
+When INFO logging is enabled, a successful prefill emits one layer-0 DropKV
+summary through the platform logger, including the retained row count and
+allocated K/V bytes for that layer.
+
+### ManifoldKV
+
+ManifoldKV (arXiv:2602.08343) ranks prompt keys by Euclidean distance
+from their centroid, separately for each KV head. It keeps the farthest
+keys and their matching values in prompt order. Select only one compression
+method per run.
+
+```json
+"manifoldkv": { "enabled": true, "keep_ratio": 0.8, "centroid_window": 0 }
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `keep_ratio` | `0.8` | Fraction in (0, 1]. Round down and keep at least one row. |
+| `centroid_window` | `0` | Use one centroid for the prompt at zero. Positive sizes split it into consecutive windows, including a final partial window. |
+
+Prefill uses the full prompt cache. The scorer reads keys only. During
+compaction the old and new K/V buffers coexist, so peak memory can exceed
+decode residency. The manager reserves space for the kept rows plus the
+generation limit. Decode appends rows without rescoring and preserves
+absolute RoPE positions. A ratio of 1 still runs scoring and compaction.
+
+On a Galaxy S25+ with Qwen3-0.6B FP32, the earlier implementation
+(41a93749) took 5.1–6.8% longer than main at a keep ratio of 0.8.
+Those single runs predate the shared Android FP16 attention path.
+Measure prefill and decode separately on the target device.
+
+Each `run()` needs a fresh, untruncated prompt. Before reusing an instance,
+call `setSessionTokenPosition(0)` or `setPrecomputedKVCache("", 0)`.
+The next run prefills the new prompt in full. Nonzero continuation and
+file save, load and resume are rejected.
+
+### R-KV
+
+R-KV (Cai et al., NeurIPS 2025, arXiv:2505.24133) ranks rows per KV head
+using attention importance and key redundancy. It keeps the most recent
+`window` rows and the highest scoring earlier rows, moving matching K/V
+pairs to the front of the existing cache in chronological order.
+
+```json
+"rkv": { "ratio": 0.9 }
+```
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `ratio` | – | Fraction removed in [0, 1). Budget is `max(window + 1, floor(prompt * (1 - ratio)))`. Zero keeps every row. |
+| `budget` | – | Fixed number of rows per head, greater than `window`. |
+| `window` | `8` | Number of recent queries used to estimate importance. |
+| `buffer` | `128` | Check for compression at absolute decode positions divisible by this value. |
+| `kernel` | `7` | Odd max-pooling width for importance scores. |
+| `threshold` | `0.5` | Similarity threshold for redundancy. |
+| `retain` | `1` | Exempt the newest similar key in the reference setting. Higher values extend this rule to several keys, bounded by live rows. |
+| `lambda` | `0.1` | Weight in [0, 1] for `lambda * importance - (1 - lambda) * redundancy`. |
+| `decode_compress` | `true` | Set to `false` to check only after prefill. |
+
+Compression requires more live rows than the budget. It runs after full
+prefill and at eligible decode positions. For 1,020 prompt tokens and a
+buffer of 128, decode starts at position 1,020. The first check occurs at
+1,024 (the fifth decode step), then 1,152 and 1,280. Physical compaction
+preserves the absolute positions used by RoPE.
+
+The manager keeps the full external K/V allocation. On supported POSIX CPU
+builds, R-KV requests page release at the start of a fresh run and for
+discarded rows after each compaction. With `ratio=0`, only the initial
+release runs. Windows and CUDA builds skip page release. Reset the session
+to position zero before a new prompt on the same instance.
+
+During compression the FP32 key pack needs
+`round_up(rows, 8) * kv_heads * head_dim * 4` bytes per active layer.
+For 32,768 rows, eight heads and dimension 128 this is 128 MiB before
+scratch buffers. This estimate excludes the cache and query history.
+The redundancy search can take O(rows² × head_dim) work per KV head.
+Actual peak RSS and latency depend on the input and platform.
+
 ## How to run
 
 ### 1. Prepare Model Files

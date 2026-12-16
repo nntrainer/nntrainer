@@ -89,7 +89,7 @@ void clLaunchStatDump(const char *phase);
 #include <cuda_context_manager.h>
 #include <cuda_elementwise.h>
 #include <cuda_emb_gather.h> // [reload] gather LUT teardown
-#include <cuda_fc_qs4cx.h> // [lmhead-tie-lut] tied-head LUT registration
+#include <cuda_fc_qs4cx.h>   // [lmhead-tie-lut] tied-head LUT registration
 #include <cuda_runtime.h>
 #include <cuda_stream_manager.h>
 #endif
@@ -399,9 +399,91 @@ void CausalLM::setupParameters(json &cfg, json &generation_cfg,
     SAMPLING_SEED = causallm::kDefaultSamplingSeed;
   rng.seed(SAMPLING_SEED);
   global_token_len = 0;
+  compact_kv_properties_.clear();
+  kv_attention_.clear();
+  rkv_config_.clear();
+  auto enabled = [&](const char *name) {
+    const auto it = nntr_cfg.find(name);
+    if (it == nntr_cfg.end())
+      return false;
+    if (!it->is_object())
+      throw std::invalid_argument(std::string(name) + " must be a JSON object");
+    // R-KV is selected by an object with ratio or budget, including
+    // ratio zero. Its own parser rejects empty or invalid objects.
+    return std::string(name) == "rkv" || it->value("enabled", false);
+  };
+  const bool drop = enabled("dropkv");
+  const bool manifold = enabled("manifoldkv");
+  const bool rkv = enabled("rkv");
+  if (drop + manifold + rkv > 1)
+    throw std::invalid_argument("Enable only one KV compression method");
+  if (!drop && !manifold && !rkv)
+    return;
+
+  if (cfg.value("model_type", std::string()) != "qwen3" ||
+      MODEL_TENSOR_TYPE != "FP32-FP32" || BATCH_SIZE != 1 ||
+      causallm_engine() != "cpu" || SKIP_PREFILL || USE_KVCACHE ||
+      NUM_TO_GENERATE <= 0 || !IS_CAUSAL || SLIDING_WINDOW != UINT_MAX ||
+      std::getenv("NNTR_KV_INT8") || prefillDriveChunk() != 0 ||
+      nntr_env_on("NNTR_KV_WINDOW_RING"))
+    throw std::invalid_argument(
+      std::string(drop ? "DropKV" : (manifold ? "ManifoldKV" : "R-KV")) +
+      " requires Qwen3 FP32-FP32 CPU, batch one, fresh full "
+      "prefill, bounded generation, no skip_prefill/int8/ring/cache file");
+
+  kv_attention_.resize(NUM_LAYERS);
+  if (rkv) {
+    const auto &settings = nntr_cfg.at("rkv");
+    if (!settings.is_object())
+      throw std::invalid_argument("rkv must be a JSON object");
+    causallm::RKVConfig config;
+    for (const auto &item : settings.items())
+      config.set(item.key(), item.value().is_string()
+                               ? item.value().get<std::string>()
+                               : item.value().dump());
+    config.validate();
+    rkv_config_ = config.serialize();
+    return;
+  }
+  if (manifold) {
+    const auto &settings = nntr_cfg.at("manifoldkv");
+    const auto ratio = settings.value("keep_ratio", json(0.8)).dump();
+    ManifoldKVConfig method{
+      kvRatio(ratio),
+      kvUnsigned(settings.value("centroid_window", json(0)).dump())};
+    method.validate();
+    compact_kv_properties_ = {
+      "manifoldkv_enabled=true", "manifoldkv_keep_ratio=" + ratio,
+      "manifoldkv_centroid_window=" + std::to_string(method.centroid_window)};
+    return;
+  }
+  const auto &settings = nntr_cfg.at("dropkv");
+  const auto keep_ratio = settings.value("keep_ratio", json(0.1)).dump();
+  DropKVConfig method;
+  method.keep_ratio = kvRatio(keep_ratio);
+  method.window = kvUnsigned(settings.value("window", json(8)).dump());
+  method.kernel = kvUnsigned(settings.value("kernel", json(11)).dump());
+  method.pooling = settings.value("pooling", std::string("max"));
+  method.validate();
+  compact_kv_properties_ = {"dropkv_enabled=true",
+                            "dropkv_keep_ratio=" + keep_ratio,
+                            "dropkv_window=" + std::to_string(method.window),
+                            "dropkv_kernel=" + std::to_string(method.kernel),
+                            "dropkv_pooling=" + method.pooling};
 }
 
 void CausalLM::allocateAndBindKVCache() {
+  if (!compact_kv_properties_.empty()) {
+    if (!kv_cache.isAllocated()) {
+      std::vector<unsigned int> widths(NUM_LAYERS);
+      for (int i = 0; i < NUM_LAYERS; ++i)
+        widths[i] = getKVCacheWidth(i);
+      kv_cache.initializeCompact(MAX_SEQ_LEN, widths);
+    }
+    kv_cache_bound = true;
+    return;
+  }
+
   if (!kv_cache.isAllocated()) {
     // dtype matches mha_core's cache placeholders so external cache storage
     // is interpreted consistently across platforms.
@@ -559,7 +641,7 @@ std::vector<float *> CausalLM::incrementalInference(
   auto *nn = static_cast<nntrainer::NeuralNetwork *>(model.get());
 
   std::unordered_map<const void *, nntrainer::Tensor *> cache_by_ptr;
-  if (kv_cache.isAllocated()) {
+  if (kv_cache.isAllocated() && !kv_cache.isCompact()) {
     for (unsigned int i = 0; i < kv_cache.getNumLayers(); ++i) {
       auto &kc = kv_cache.getKeyCache(i);
       auto &vc = kv_cache.getValueCache(i);
@@ -947,6 +1029,9 @@ std::string CausalLM::kvCacheModelTag() const {
 }
 
 void CausalLM::save_kvcache(std::string path, int to_) {
+  if (!compact_kv_properties_.empty() || !rkv_config_.empty())
+    throw std::invalid_argument(
+      "Compressed KV cache serialization is unsupported");
   if (!kv_cache.isAllocated()) {
     throw std::runtime_error(
       "save_kvcache called before allocateAndBindKVCache()");
@@ -974,23 +1059,41 @@ static inline void retire_decode_capture() {
 }
 
 void CausalLM::setSessionTokenPosition(unsigned int pos) {
+  if ((!compact_kv_properties_.empty() || !rkv_config_.empty()) && pos != 0)
+    throw std::invalid_argument(
+      "Compressed KV cannot resume at a nonzero position");
   USE_KVCACHE = false;
   PRE_COMPUTED_CACHE_PATH.clear();
   SYS_PROMP_LEN = 0;
   global_token_len = pos;
+  if (!compact_kv_properties_.empty() && kv_cache.isAllocated()) {
+    kv_cache.reset();
+    setKVCachePosition(0);
+  }
   retire_decode_capture();
 }
 
 void CausalLM::setPrecomputedKVCache(const std::string &path,
                                      unsigned int sys_prompt_token_len) {
+  if (!path.empty() &&
+      (!compact_kv_properties_.empty() || !rkv_config_.empty()))
+    throw std::invalid_argument(
+      "Compressed KV cache serialization is unsupported");
   USE_KVCACHE = !path.empty();
   PRE_COMPUTED_CACHE_PATH = path;
   SYS_PROMP_LEN = USE_KVCACHE ? sys_prompt_token_len : 0;
   global_token_len = 0;
+  if (!compact_kv_properties_.empty() && kv_cache.isAllocated()) {
+    kv_cache.reset();
+    setKVCachePosition(0);
+  }
   retire_decode_capture();
 }
 
 void CausalLM::load_kvcache(std::string path, int to_) {
+  if (!compact_kv_properties_.empty() || !rkv_config_.empty())
+    throw std::invalid_argument(
+      "Compressed KV cache serialization is unsupported");
   if (!kv_cache.isAllocated()) {
     allocateAndBindKVCache();
   }
@@ -1004,6 +1107,9 @@ void CausalLM::load_kvcache(std::string path, int to_) {
 
 unsigned int CausalLM::resumeFromKVCacheFile(const std::string &path,
                                              unsigned int token_len) {
+  if (!compact_kv_properties_.empty() || !rkv_config_.empty())
+    throw std::invalid_argument(
+      "Compressed KV cache serialization is unsupported");
   if (!kv_cache.isAllocated()) {
     allocateAndBindKVCache();
   }
@@ -1349,6 +1455,12 @@ void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
                              "initialize() before run().");
   }
 
+  if ((!compact_kv_properties_.empty() || !rkv_config_.empty()) &&
+      (global_token_len || USE_KVCACHE || SKIP_PREFILL || prefillDriveChunk() ||
+       causallm_engine() != "cpu"))
+    throw std::invalid_argument(
+      "Compressed KV requires a fresh full CPU prefill");
+
   struct StreamerEndGuard {
     BaseStreamer *streamer;
     ~StreamerEndGuard() { streamer_end(streamer); }
@@ -1519,6 +1631,33 @@ void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
   _input.clear();
 
   unsigned int init_len = init_input.size();
+  if (!compact_kv_properties_.empty() || !rkv_config_.empty()) {
+    if (!init_len || performance_metrics.prompt_truncated_tokens ||
+        unlimited_generation ||
+        static_cast<uint64_t>(init_len) + reserved_for_generation >
+          std::min<uint64_t>(MAX_SEQ_LEN, MAX_POSITION_EMBEDDINGS))
+      throw std::invalid_argument(
+        "Compressed KV requires bounded generation and a prompt within the "
+        "full-prefill plane and logical limit");
+    for (int i = 0; i < NUM_LAYERS; ++i) {
+      auto attention = kv_attention_.at(i).lock();
+      if (!attention)
+        throw std::invalid_argument("Missing compact KV attention layer");
+      if (rkv_config_.empty()) {
+        attention->beginCompactSequence(kv_cache.getCompactCache(i), init_len,
+                                        reserved_for_generation);
+      } else {
+        // R-KV uses the full external planes. Reset once at run start,
+        // including keep-only runs, before the first write.
+        attention->beginRKVSequence(rkv_config_, init_len);
+        rkvReleaseRows(kv_cache.getKeyCache(i), 0);
+        rkvReleaseRows(kv_cache.getValueCache(i), 0);
+      }
+    }
+    if (!rkv_config_.empty())
+      std::clog << "[R-KV] " << RKVConfig::parse(rkv_config_).describe(init_len)
+                << std::endl;
+  }
   float *input_sample =
     (float *)malloc(sizeof(float) * BATCH_SIZE * MAX_SEQ_LEN);
   std::vector<bool> eos_list(BATCH_SIZE, false);
@@ -1539,6 +1678,8 @@ void CausalLM::run(const WSTR prompt, bool do_sample, const WSTR system_prompt,
   std::vector<int64_t> token_ids;
   input.push_back(input_sample);
   auto build_inference_inputs = [&]() {
+    if (kv_cache.isCompact())
+      return std::vector<float *>{input_sample};
     std::vector<std::pair<std::string, float *>> cache_inputs;
     cache_inputs.reserve(static_cast<size_t>(NUM_LAYERS) * 2);
     for (int i = 0; i < NUM_LAYERS; ++i) {

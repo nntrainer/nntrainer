@@ -30,6 +30,30 @@
 
 namespace causallm {
 
+void KVCacheManager::initializeCompact(
+  unsigned int max_seq_len, const std::vector<unsigned int> &kv_widths) {
+  if (isAllocated() || !max_seq_len || kv_widths.empty() ||
+      std::find(kv_widths.begin(), kv_widths.end(), 0u) != kv_widths.end())
+    throw std::invalid_argument("Invalid compact KV manager initialization");
+  std::vector<LayerCache> pending(kv_widths.size());
+  for (size_t i = 0; i < pending.size(); ++i) {
+    pending[i].compact = std::make_unique<CompactKVCache>();
+    pending[i].compact->layer = static_cast<unsigned int>(i);
+  }
+  kv_widths_ = kv_widths;
+  layer_caches_ = std::move(pending);
+  max_seq_len_ = max_seq_len;
+  batch_size_ = 1;
+  cache_pos_ = 0;
+  compact_ = true;
+}
+
+CompactKVCache &KVCacheManager::getCompactCache(unsigned int layer_idx) {
+  if (!compact_ || layer_idx >= layer_caches_.size())
+    throw std::invalid_argument("Compact KV storage is not configured");
+  return *layer_caches_[layer_idx].compact;
+}
+
 void KVCacheManager::allocate(unsigned int num_layers, unsigned int batch_size,
                               unsigned int max_seq_len,
                               unsigned int num_heads_kv, unsigned int head_dim,
@@ -436,9 +460,20 @@ void KVCacheManager::advance(unsigned int step_size) {
   cache_pos_ += step_size;
 }
 
-void KVCacheManager::reset() { cache_pos_ = 0; }
+void KVCacheManager::reset() {
+  if (compact_) {
+    for (auto &layer : layer_caches_) {
+      const auto index = layer.compact->layer;
+      *layer.compact = CompactKVCache();
+      layer.compact->layer = index;
+    }
+  }
+  cache_pos_ = 0;
+}
 
 nntrainer::Tensor &KVCacheManager::getKeyCache(unsigned int layer_idx) {
+  if (compact_)
+    return getCompactCache(layer_idx).key;
   if (layer_idx >= layer_caches_.size()) {
     throw std::out_of_range("KVCacheManager::getKeyCache: invalid layer_idx");
   }
@@ -446,15 +481,37 @@ nntrainer::Tensor &KVCacheManager::getKeyCache(unsigned int layer_idx) {
 }
 
 nntrainer::Tensor &KVCacheManager::getValueCache(unsigned int layer_idx) {
+  if (compact_)
+    return getCompactCache(layer_idx).value;
   if (layer_idx >= layer_caches_.size()) {
     throw std::out_of_range("KVCacheManager::getValueCache: invalid layer_idx");
   }
   return layer_caches_[layer_idx].value_cache;
 }
 
+namespace {
+nntrainer::Tensor compactView(nntrainer::Tensor &tensor, unsigned int batch,
+                              unsigned int from, unsigned int rows,
+                              unsigned int limit) {
+  if (batch || !rows || from > limit || rows > limit - from ||
+      limit > tensor.height())
+    throw std::out_of_range("Compact KV view exceeds valid physical rows");
+  auto dim = tensor.getDim();
+  dim.height(rows);
+  return tensor.getSharedDataTensor(
+    dim, static_cast<size_t>(from) * tensor.width(), true);
+}
+} // namespace
+
 nntrainer::Tensor KVCacheManager::getKeyCacheWriteView(unsigned int layer_idx,
                                                        unsigned int batch,
                                                        unsigned int step_size) {
+  if (compact_) {
+    auto &cache = getCompactCache(layer_idx);
+    return compactView(cache.key, batch, cache.live, step_size,
+                       cache.key.height());
+  }
+
   if (layer_idx >= layer_caches_.size()) {
     throw std::out_of_range(
       "KVCacheManager::getKeyCacheWriteView: invalid layer_idx");
@@ -475,6 +532,12 @@ nntrainer::Tensor KVCacheManager::getKeyCacheWriteView(unsigned int layer_idx,
 
 nntrainer::Tensor KVCacheManager::getValueCacheWriteView(
   unsigned int layer_idx, unsigned int batch, unsigned int step_size) {
+  if (compact_) {
+    auto &cache = getCompactCache(layer_idx);
+    return compactView(cache.value, batch, cache.live, step_size,
+                       cache.value.height());
+  }
+
   if (layer_idx >= layer_caches_.size()) {
     throw std::out_of_range(
       "KVCacheManager::getValueCacheWriteView: invalid layer_idx");
@@ -496,6 +559,11 @@ nntrainer::Tensor KVCacheManager::getValueCacheWriteView(
 nntrainer::Tensor KVCacheManager::getKeyCacheReadView(unsigned int layer_idx,
                                                       unsigned int batch,
                                                       unsigned int read_len) {
+  if (compact_) {
+    auto &cache = getCompactCache(layer_idx);
+    return compactView(cache.key, batch, 0, read_len, cache.live);
+  }
+
   if (layer_idx >= layer_caches_.size()) {
     throw std::out_of_range(
       "KVCacheManager::getKeyCacheReadView: invalid layer_idx");
@@ -517,6 +585,11 @@ nntrainer::Tensor KVCacheManager::getKeyCacheReadView(unsigned int layer_idx,
 nntrainer::Tensor KVCacheManager::getValueCacheReadView(unsigned int layer_idx,
                                                         unsigned int batch,
                                                         unsigned int read_len) {
+  if (compact_) {
+    auto &cache = getCompactCache(layer_idx);
+    return compactView(cache.value, batch, 0, read_len, cache.live);
+  }
+
   if (layer_idx >= layer_caches_.size()) {
     throw std::out_of_range(
       "KVCacheManager::getValueCacheReadView: invalid layer_idx");
@@ -660,6 +733,9 @@ void KVCacheManager::save(const std::string &path) const {
 
 void KVCacheManager::save(const std::string &path, unsigned int seq_len,
                           const std::string &model_tag) const {
+  if (compact_)
+    throw std::invalid_argument("Compact KV cache files are unsupported");
+
   if (layer_caches_.empty()) {
     throw std::runtime_error("KVCacheManager::save: not allocated");
   }
@@ -750,6 +826,9 @@ void KVCacheManager::save(const std::string &path, unsigned int seq_len,
 
 unsigned int KVCacheManager::load(const std::string &path, unsigned int seq_len,
                                   const std::string &model_tag) {
+  if (compact_)
+    throw std::invalid_argument("Compact KV cache files are unsupported");
+
   if (layer_caches_.empty()) {
     throw std::runtime_error("KVCacheManager::load: not allocated");
   }

@@ -590,6 +590,8 @@ if get_option('enable-test')
         meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_qwen2.cpp',
         meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_qwen2_reference.cpp',
         meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_qwen3.cpp',
+        meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_rkv.cpp',
+        meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_rkv_feedback.cpp',
         meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_qwen3_reference.cpp',
         meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_qwen3_embedding_reference.cpp',
         meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_qwen2_embedding_reference.cpp',
@@ -617,6 +619,47 @@ if get_option('enable-test')
       timeout: 60,
       suite: 'unittests',
       env: {'NNTR_QUANTIZE_BIN': e_quantize.full_path()}
+    )
+  endif
+
+  # Compact-cache regressions also run in FP16 builds: Q/K/V activations
+  # remain FP32, while the actual cache tensor type follows the build.
+  if platform in model_unittest_platforms
+    unittest_causallm_dropkv = executable(
+      'unittest_causallm_dropkv',
+      [
+        meson.source_root() / 'test' / 'unittest' / 'models' / 'causallm_test_utils.cpp',
+        meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_dropkv.cpp',
+        meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_dropkv_feedback.cpp',
+      ],
+      dependencies: [nntrainer_dep, nntrainer_ccapi_dep, gtest_main_dep,
+                     causallm_layer_dependencies, causallm_dep],
+      include_directories: causallm_inc + [causallm_unittest_inc],
+      install: false,
+    )
+    test('unittest_causallm_dropkv', unittest_causallm_dropkv,
+      args: '--gtest_output=xml:@0@/unittest_causallm_dropkv.xml'.format(meson.build_root()),
+      env: {'NNTR_ENGINE': 'cpu'},
+      timeout: 60,
+      suite: 'unittests',
+    )
+    unittest_causallm_manifoldkv = executable(
+      'unittest_causallm_manifoldkv',
+      [
+        meson.source_root() / 'test' / 'unittest' / 'models' / 'causallm_test_utils.cpp',
+        meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_manifoldkv.cpp',
+        meson.source_root() / 'test' / 'unittest' / 'models' / 'unittest_causallm_manifoldkv_feedback.cpp',
+      ],
+      dependencies: [nntrainer_dep, nntrainer_ccapi_dep, gtest_main_dep,
+                     causallm_layer_dependencies, causallm_dep],
+      include_directories: causallm_inc + [causallm_unittest_inc],
+      install: false,
+    )
+    test('unittest_causallm_manifoldkv', unittest_causallm_manifoldkv,
+      args: '--gtest_output=xml:@0@/unittest_causallm_manifoldkv.xml'.format(meson.build_root()),
+      env: {'NNTR_ENGINE': 'cpu'},
+      timeout: 60,
+      suite: 'unittests',
     )
   endif
 
