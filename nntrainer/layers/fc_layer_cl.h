@@ -135,6 +135,7 @@ public:
 private:
   bool skip_prefill =
     false; /**< skip compute during prefill (Gemma4 KV-share) */
+  bool last_row_only = false; /**< output holds only the last input row */
   std::tuple<props::Unit, props::FusedActivation, props::PlanLastRowOnly>
     fc_props; /**< fc layer properties : unit - number of output neurons;
                    fused_activation - inline activation epilogue;

@@ -109,14 +109,12 @@ void FullyConnectedLayer::finalize(InitLayerContext &context) {
   output_dims[0] = in_dim;
   is_nchw ? output_dims[0].width(unit) : output_dims[0].channel(unit);
 
-  // Same planning contract the neutral FC states, so the property reads the
-  // same whichever engine resolves "fully_connected": a head the model has
-  // declared to produce only its last row is planned at height 1 instead of
-  // the graph-build height, whose rows above the first are allocated and never
-  // written. Read with skip_prefill, which is what makes the rest of the plane
-  // dead in the first place.
+  // Same planning contract as FullyConnectedLayerCl: a head declared to
+  // produce only its last row is planned at height 1 and computes only the
+  // last input row of each step (an LM head needs only that row's logits).
   auto &plan_last_row_only = std::get<props::PlanLastRowOnly>(fc_props);
-  if (skip_prefill && !plan_last_row_only.empty() && plan_last_row_only.get())
+  last_row_only = !plan_last_row_only.empty() && plan_last_row_only.get();
+  if (last_row_only)
     output_dims[0].height(1);
 
   output_dims[0].setTensorType(
@@ -279,15 +277,36 @@ void FullyConnectedLayer::forwarding(RunLayerContext &context, bool training) {
   Tensor &hidden_ = context.getOutput(SINGLE_INOUT_IDX);
   Tensor &input_ = context.getInput(SINGLE_INOUT_IDX);
 
+  const bool has_lora = !std::get<props::LoraRank>(fc_props).empty();
   ///@todo This dequantization action should be moved to tensor.dot()
-  if (quantizer != nullptr) {
-    Tensor weight_ = quantizer->dequantize(weight, input_.getDataType());
-    input_.dot(weight_, hidden_, false, false);
+  Tensor weight_ = quantizer != nullptr
+                     ? quantizer->dequantize(weight, input_.getDataType())
+                     : Tensor();
+  Tensor &w = quantizer != nullptr ? weight_ : weight;
+
+  if (last_row_only && input_.height() > 1) {
+    // The output holds one row per batch: project the last input row only.
+    NNTR_THROW_IF(has_lora, std::invalid_argument)
+      << "fully_connected '" << context.getName()
+      << "': plan_last_row_only does not support LoRA";
+    TensorDim in_row_dim = input_.getDim();
+    TensorDim out_row_dim = hidden_.getDim();
+    in_row_dim.batch(1);
+    in_row_dim.height(1);
+    out_row_dim.batch(1);
+    const size_t last_off = (input_.height() - 1) * input_.width();
+    for (unsigned int b = 0; b < hidden_.batch(); ++b) {
+      Tensor in_row = input_.getSharedDataTensor(
+        in_row_dim, b * input_.getDim().getFeatureLen() + last_off, true);
+      Tensor out_row = hidden_.getSharedDataTensor(
+        out_row_dim, b * hidden_.getDim().getFeatureLen(), true);
+      in_row.dot(w, out_row, false, false);
+    }
   } else {
-    input_.dot(weight, hidden_, false, false);
+    input_.dot(w, hidden_, false, false);
   }
 
-  if (!std::get<props::LoraRank>(fc_props).empty()) {
+  if (has_lora) {
     Tensor &loraA = context.getWeight(lora_idx[LORAParams::loraA]);
     Tensor &loraB = context.getWeight(lora_idx[LORAParams::loraB]);
     Tensor &hidden_tmp_lora = context.getTensor(lora_idx[LORAParams::loraTmp]);
@@ -352,19 +371,26 @@ void FullyConnectedLayer::incremental_forwarding(RunLayerContext &context,
   TensorDim input_step_dim = input_dim;
   TensorDim hidden_step_dim = hidden_dim;
 
+  // last_row_only: project only the step's last row into the 1-row output.
+  const unsigned int step_rows = last_row_only ? 1 : to - from;
+  const size_t in_row_off =
+    (last_row_only && input_dim.height() > 1)
+      ? static_cast<size_t>(to - from - 1) * input_dim.width()
+      : 0;
+
   input_step_dim.batch(1);
   if (input_dim.height() > 1)
-    input_step_dim.height(to - from);
+    input_step_dim.height(step_rows);
   hidden_step_dim.batch(1);
   if (hidden_dim.height() > 1)
-    hidden_step_dim.height(to - from);
+    hidden_step_dim.height(step_rows);
 
   auto &fused_act = std::get<props::FusedActivation>(fc_props);
 
   // @todo make it parallelized with batch axis
   for (unsigned int b = 0; b < hidden_.batch(); ++b) {
     Tensor input_step = input_.getSharedDataTensor(
-      input_step_dim, b * hidden_dim.getFeatureLen(), true);
+      input_step_dim, b * input_dim.getFeatureLen() + in_row_off, true);
     Tensor hidden_step = hidden_.getSharedDataTensor(
       hidden_step_dim, b * hidden_dim.getFeatureLen(), true);
 
@@ -374,12 +400,12 @@ void FullyConnectedLayer::incremental_forwarding(RunLayerContext &context,
       nntrainer::TensorDim hidden_tmp_lora_step_dim = hidden_tmp_lora.getDim();
       hidden_tmp_lora_step_dim.batch(1);
       if (hidden_tmp_lora_step_dim.height() > 1)
-        hidden_tmp_lora_step_dim.height(to - from);
+        hidden_tmp_lora_step_dim.height(step_rows);
 
       nntrainer::TensorDim hidden_out_lora_step_dim = hidden_out_lora.getDim();
       hidden_out_lora_step_dim.batch(1);
       if (hidden_out_lora_step_dim.height() > 1)
-        hidden_out_lora_step_dim.height(to - from);
+        hidden_out_lora_step_dim.height(step_rows);
 
       nntrainer::Tensor hidden_tmp_lora_step =
         hidden_tmp_lora.getSharedDataTensor(
