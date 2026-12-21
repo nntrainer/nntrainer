@@ -73,10 +73,11 @@ void FullyConnectedLayerCl::finalize(InitLayerContext &context) {
   // rows above the first are never written -- at a vocabulary-sized unit that
   // is hundreds of megabytes of dead activation, which costs bandwidth in
   // every decode kernel and leaves the next layer reading rows nothing wrote.
-  // Plan it at height 1 instead; the incremental path already clamps its step
-  // view to a tensor that has a single row.
+  // Plan it at height 1 instead. Without skip_prefill the head still runs
+  // during prefill, and then projects only the last input row of the step.
   auto &plan_last_row_only = std::get<props::PlanLastRowOnly>(fc_props);
-  if (skip_prefill && !plan_last_row_only.empty() && plan_last_row_only.get())
+  last_row_only = !plan_last_row_only.empty() && plan_last_row_only.get();
+  if (last_row_only)
     output_dims[0].height(1);
 
   output_dims[0].setTensorType(
@@ -142,7 +143,24 @@ void FullyConnectedLayerCl::forwarding(RunLayerContext &context,
 
   // output = input * weight. The backend's ComputeOps owns the GEMM
   // (ClComputeOps::fc on the gpu engine, the host dot on the CPU table).
-  input_.getOps()->fc(input_, weight, hidden_);
+  if (last_row_only && input_.height() > 1) {
+    // The output holds one row per batch: project the last input row only.
+    TensorDim in_row_dim = input_.getDim();
+    TensorDim out_row_dim = hidden_.getDim();
+    in_row_dim.batch(1);
+    in_row_dim.height(1);
+    out_row_dim.batch(1);
+    const size_t last_off = (input_.height() - 1) * input_.width();
+    for (unsigned int b = 0; b < hidden_.batch(); ++b) {
+      Tensor in_row = input_.getSharedDataTensor(
+        in_row_dim, b * input_.getDim().getFeatureLen() + last_off, true);
+      Tensor out_row = hidden_.getSharedDataTensor(
+        out_row_dim, b * hidden_.getDim().getFeatureLen(), true);
+      in_row.getOps()->fc(in_row, weight, out_row);
+    }
+  } else {
+    input_.getOps()->fc(input_, weight, hidden_);
+  }
 
   if (auto &disable_bias = std::get<props::DisableBias>(*layer_impl_props);
       disable_bias.empty() || disable_bias.get() == false) {
@@ -204,13 +222,20 @@ void FullyConnectedLayerCl::incremental_forwarding(RunLayerContext &context,
   // Dense module sitting after the Pooling module -- would otherwise be asked
   // for a (to - from)-row view of a 1-row buffer, and getSharedDataTensor()
   // throws "Creating shared tensor of size bigger than tensor memory."
+  // last_row_only: project only the step's last row into the 1-row output.
+  const unsigned int step_rows = last_row_only ? 1 : to - from;
+  const size_t in_row_off =
+    (last_row_only && input_dim.height() > 1)
+      ? static_cast<size_t>(to - from - 1) * input_dim.width()
+      : 0;
   if (input_dim.height() > 1)
-    input_step_dim.height(to - from);
+    input_step_dim.height(step_rows);
   if (hidden_dim.height() > 1)
-    hidden_step_dim.height(to - from);
+    hidden_step_dim.height(step_rows);
 
   // @todo: only correct for batch size 1
-  Tensor input_step = input_.getSharedDataTensor(input_step_dim, 0, true);
+  Tensor input_step =
+    input_.getSharedDataTensor(input_step_dim, in_row_off, true);
   Tensor hidden_step = hidden_.getSharedDataTensor(hidden_step_dim, 0, true);
 
   input_step.getOps()->fc(input_step, weight, hidden_step);

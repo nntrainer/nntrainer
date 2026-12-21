@@ -124,7 +124,7 @@ plannedGpuOutputHeight(const std::vector<std::string> &props) {
 TEST(FullyConnectedGPU, planLastRowOnly_p) {
   EXPECT_EQ(plannedGpuOutputHeight({"unit=5"}), 8u);
   EXPECT_EQ(plannedGpuOutputHeight({"unit=5", "skip_prefill=true"}), 8u);
-  EXPECT_EQ(plannedGpuOutputHeight({"unit=5", "plan_last_row_only=true"}), 8u);
+  EXPECT_EQ(plannedGpuOutputHeight({"unit=5", "plan_last_row_only=true"}), 1u);
   EXPECT_EQ(plannedGpuOutputHeight(
               {"unit=5", "skip_prefill=true", "plan_last_row_only=true"}),
             1u);

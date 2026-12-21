@@ -10,6 +10,7 @@
  * @author Parichay Kapoor <pk.kapoor@samsung.com>
  * @bug No known bugs except for NYI items
  */
+#include <random>
 #include <tuple>
 
 #include <gtest/gtest.h>
@@ -82,8 +83,8 @@ auto fc_basic_single_batch_w16a16 = LayerGoldenTestParamType(
 auto fc_basic_no_decay_w16a16 = LayerGoldenTestParamType(
   nntrainer::createLayer<nntrainer::FullyConnectedLayer>,
   {"unit=5", "weight_decay=0.0", "bias_decay=0.0"}, "3:1:1:10",
-  "fc_plain_w16a16.nnlayergolden", LayerGoldenTestParamOptions::DEFAULT,
-  "nchw", "fp16", "fp16");
+  "fc_plain_w16a16.nnlayergolden", LayerGoldenTestParamOptions::DEFAULT, "nchw",
+  "fp16", "fp16");
 
 GTEST_PARAMETER_TEST(FullyConnected16, LayerGoldenTest,
                      ::testing::Values(fc_basic_plain_w16a16,
@@ -166,12 +167,11 @@ TEST(FullyConnected, planLastRowOnlySet_p) {
 }
 
 /**
- * @brief The property is read together with skip_prefill: on a layer that does
- * fill every row, shortening the plan would drop the rows it writes, so the
- * collapse is not applied.
+ * @brief The property alone collapses the plan: a head that runs during
+ * prefill projects only the last row of each step into the single row.
  */
 TEST(FullyConnected, planLastRowOnlyWithoutSkipPrefill_p) {
-  EXPECT_EQ(plannedOutputHeight({"unit=5", "plan_last_row_only=true"}), 8u);
+  EXPECT_EQ(plannedOutputHeight({"unit=5", "plan_last_row_only=true"}), 1u);
 }
 
 /**
@@ -181,4 +181,84 @@ TEST(FullyConnected, planLastRowOnlyFalse_p) {
   EXPECT_EQ(plannedOutputHeight(
               {"unit=5", "skip_prefill=true", "plan_last_row_only=false"}),
             8u);
+}
+
+/**
+ * @brief Run a last-row-only FC over an eight-row input and compare its single
+ * output row with input row @a ref_row projected by the weight.
+ *
+ * @param from step start passed to incremental_forwarding
+ * @param to step end passed to incremental_forwarding
+ * @param ref_row input row the output must be computed from
+ * @param incremental run incremental_forwarding (else forwarding)
+ */
+static void checkLastRowOnly(unsigned int from, unsigned int to,
+                             unsigned int ref_row, bool incremental) {
+  const unsigned int H = 8, K = 4, N = 5;
+  nntrainer::FullyConnectedLayer layer;
+  layer.setProperty({"unit=5", "disable_bias=true", "plan_last_row_only=true"});
+  ml::train::TensorDim in_dim({1, 1, H, K});
+  nntrainer::InitLayerContext init_ctx({in_dim}, {true}, false, "fc", "", 0.0f,
+                                       {"NCHW", "FP32", "FP32"}, 1.0f,
+                                       ml::train::ExecutionMode::INFERENCE);
+  layer.finalize(init_ctx);
+  ASSERT_EQ(init_ctx.getWeightsSpec().size(), 1u);
+
+  std::mt19937 rng(20261221);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  const auto &w_spec = init_ctx.getWeightsSpec()[0];
+  nntrainer::Weight weight(std::get<0>(w_spec), nntrainer::Initializer::ZEROS,
+                           nntrainer::WeightRegularizer::NONE, 1.0f, 0.0f, 0.0f,
+                           false, true, std::get<8>(w_spec));
+  nntrainer::Tensor &w = weight.getVariableRef();
+  for (size_t i = 0; i < w.size(); ++i)
+    w.getData<float>()[i] = dist(rng);
+
+  nntrainer::Var_Grad input(in_dim, nntrainer::Initializer::NONE, false, true,
+                            "fc:input");
+  nntrainer::Var_Grad output(init_ctx.getOutSpecs()[0].variable_spec.dim,
+                             nntrainer::Initializer::NONE, false, true,
+                             "fc:output");
+  nntrainer::Tensor &in = input.getVariableRef();
+  nntrainer::Tensor &out = output.getVariableRef();
+  ASSERT_EQ(out.size(), N);
+  for (size_t i = 0; i < in.size(); ++i)
+    in.getData<float>()[i] = dist(rng);
+
+  nntrainer::RunLayerContext run_ctx("fc", false, 0.0f, false, 1.0f, nullptr,
+                                     false, {&weight}, {&input}, {&output}, {});
+  if (incremental)
+    layer.incremental_forwarding(run_ctx, from, to, false);
+  else
+    layer.forwarding(run_ctx, false);
+
+  for (unsigned int n = 0; n < N; ++n) {
+    double ref = 0.0;
+    for (unsigned int k = 0; k < K; ++k)
+      ref +=
+        in.getData<float>()[ref_row * K + k] * w.getData<float>()[k * N + n];
+    EXPECT_NEAR(out.getData<float>()[n], ref, 1e-5) << "col " << n;
+  }
+}
+
+/**
+ * @brief A prefill step of six rows projects its last row (row 5).
+ */
+TEST(FullyConnected, planLastRowOnlyPrefillLastRow_p) {
+  checkLastRowOnly(0, 6, 5, true);
+}
+
+/**
+ * @brief A decode step reads its single live row at the buffer base.
+ */
+TEST(FullyConnected, planLastRowOnlyDecodeStep_p) {
+  checkLastRowOnly(6, 7, 0, true);
+}
+
+/**
+ * @brief forwarding() over the whole input projects the last row (row 7).
+ */
+TEST(FullyConnected, planLastRowOnlyForwarding_p) {
+  checkLastRowOnly(0, 8, 7, false);
 }
